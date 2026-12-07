@@ -33,10 +33,13 @@ each feed only returns events in the insured window):
 - USGS:
   `https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00&minmagnitude=6.0&latitude=23.819&longitude=121.562&maxradiuskm=100`
 - EMSC:
-  `https://www.seismicportal.eu/fdsnws/event/1/query?format=json&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00&minmagnitude=6.0&latitude=23.819&longitude=121.562&maxradiuskm=100`
+  `https://www.seismicportal.eu/fdsnws/event/1/query?format=json&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00&minmagnitude=6.0&latitude=23.819&longitude=121.562&maxradius=0.9`
 
 Pass both URLs as one comma-separated string to
-`request_attestation`. Expected agreed magnitude is 74 (M7.4 on both
+`request_attestation`. Note the radius parameter differs between the
+two catalogues: USGS takes `maxradiuskm=100`, EMSC takes
+`maxradius=0.9` (degrees, about 100 km) — `maxradiuskm` on EMSC
+returns HTTP 400. Expected agreed magnitude is 74 (M7.4 on both
 catalogues, so the minimum across sources is 74), which is at or
 above the 60 threshold, so the policy pays out. If either catalogue
 has since revised its magnitude, the agreed value is the minimum of
