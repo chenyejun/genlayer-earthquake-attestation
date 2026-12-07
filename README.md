@@ -97,7 +97,7 @@ returns events in the insured window:
 
 ```
 https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=...&endtime=...&minmagnitude=...&latitude=..&longitude=..&maxradiuskm=..
-https://www.seismicportal.eu/fdsnws/event/1/query?format=json&starttime=...&endtime=...&minmagnitude=...&latitude=..&longitude=..&maxradiuskm=..
+https://www.seismicportal.eu/fdsnws/event/1/query?format=json&starttime=...&endtime=...&minmagnitude=...&latitude=..&longitude=..&maxradius=0.9
 ```
 
 Any 2xx status counts as loaded; 429/5xx is transient; any other
