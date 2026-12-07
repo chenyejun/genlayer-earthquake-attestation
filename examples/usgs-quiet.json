@@ -1,0 +1,1 @@
+{"bbox":[],"features":[],"metadata":{"api":"1.14.1","count":0,"generated":1712113200000,"status":200,"title":"USGS Earthquakes","url":"https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00&minmagnitude=6.0&latitude=23.819&longitude=121.562&maxradiuskm=100"},"type":"FeatureCollection"}
