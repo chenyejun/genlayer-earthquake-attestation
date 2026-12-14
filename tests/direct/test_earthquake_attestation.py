@@ -17,6 +17,13 @@ Runs the contract in-process with mocked web and LLM responses
   already recorded, so the disagreement tests assert
   run_validator() is False rather than re-reading state.
 
+The catalogue sources are bound to the policy: the contract builds
+the USGS and EMSC query URLs itself from the stored coordinates,
+radius, threshold, and window, and request_attestation takes no URL
+from the caller. The mocks below are therefore registered against
+the exact bound URLs, and one test pins those URLs character for
+character.
+
 Every test body runs inside `with vm.activate():`. The context
 manager's exit evicts the SDK modules, which resets the runner's
 one-contract-per-process registration — without it, the second
@@ -37,51 +44,71 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
 ONE_GEN = 10**18
 
-URL_USGS = (
-    "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson"
-    "&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00"
-    "&minmagnitude=6.0&latitude=23.819&longitude=121.562&maxradiuskm=100"
-)
-URL_EMSC = (
-    "https://www.seismicportal.eu/fdsnws/event/1/query?format=json"
-    "&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00"
-    "&minmagnitude=6.0&latitude=23.819&longitude=121.562&maxradiuskm=100"
-)
-URL_THIRD = (
-    "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson"
-    "&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00"
-    "&minmagnitude=5.0&latitude=23.819&longitude=121.562&maxradiuskm=200"
-)
-URL_FOURTH = (
-    "https://www.seismicportal.eu/fdsnws/event/1/query?format=json"
-    "&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00"
-    "&minmagnitude=5.0&latitude=23.819&longitude=121.562&maxradiuskm=200"
-)
-
 # 2026-12-07T00:00:00Z. Windows are chosen against this warp time.
 WARP = "2026-12-07T00:00:00Z"
 WINDOW_START = 1796083200  # 2026-12-01T00:00:00Z
-WINDOW_END = 1796169600  # 2026-12-02T00:00:00Z
-FUTURE_START = 1796515200  # 2026-12-06T00:00:00Z
+WINDOW_END = 1796169600  # 2026-12-02T00:00:00Z, ended 5 days before warp
+FUTURE_START = 1796515200  # 2026-12-06T00:00:00Z, already started at warp
 FUTURE_END = 1796688000  # 2026-12-08T00:00:00Z
+LATER_START = 1796860800  # 2026-12-10T00:00:00Z, after warp
+LATER_END = 1796947200  # 2026-12-11T00:00:00Z
 OLD_START = 1795132800  # 2026-11-20T00:00:00Z
-OLD_END = 1795219200  # 2026-11-21T00:00:00Z
+OLD_END = 1795219200  # 2026-11-21T00:00:00Z, ended 16 days before warp
+VERY_OLD_START = 1790812800  # 2026-10-01T00:00:00Z
+VERY_OLD_END = 1790899200  # 2026-10-02T00:00:00Z, ended 66 days before warp
 RECENT_END = 1796428800  # 2026-12-05T00:00:00Z, under 7 days before warp
 
 LAT_TAIWAN = 23819000
 LON_TAIWAN = 121562000
 
 
+def _bound_urls(start_iso, end_iso, minmagnitude="4.0", lat="23.819", lon="121.562",
+                radius=100, maxradius="0.900"):
+    """The two bound catalogue URLs the contract builds for a policy,
+    in fixed order: USGS FDSN first, EMSC FDSN second. Defaults match
+    the default test policy (Taiwan, radius 100 km, threshold 60, so
+    the bound minimum-magnitude filter is 4.0)."""
+    usgs = (
+        "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson"
+        "&starttime=" + start_iso + "&endtime=" + end_iso
+        + "&minmagnitude=" + minmagnitude
+        + "&latitude=" + lat + "&longitude=" + lon
+        + "&maxradiuskm=" + str(radius)
+    )
+    emsc = (
+        "https://www.seismicportal.eu/fdsnws/event/1/query?format=json"
+        "&starttime=" + start_iso + "&endtime=" + end_iso
+        + "&minmagnitude=" + minmagnitude
+        + "&latitude=" + lat + "&longitude=" + lon
+        + "&maxradius=" + maxradius
+    )
+    return usgs, emsc
+
+
+URL_USGS, URL_EMSC = _bound_urls("2026-12-01T00:00:00", "2026-12-02T00:00:00")
+OLD_USGS, OLD_EMSC = _bound_urls("2026-11-20T00:00:00", "2026-11-21T00:00:00")
+VERY_OLD_USGS, VERY_OLD_EMSC = _bound_urls("2026-10-01T00:00:00", "2026-10-02T00:00:00")
+
+
 def _fixture(name):
     return (EXAMPLES / name).read_text()
 
 
+def _feed(*magnitudes):
+    """A minimal catalogue body with one "mag" entry per magnitude,
+    in the order given."""
+    features = ",".join(
+        '{"type":"Feature","properties":{"mag":' + str(mag) + ',"place":"Test"}}'
+        for mag in magnitudes
+    )
+    return '{"type":"FeatureCollection","features":[' + features + "]}"
+
+
 def _answer(*entries):
-    """One mocked model answer: (url, max_magnitude_tenths, quake_count)*."""
+    """One mocked model answer: (url, max_magnitude_raw token)*."""
     return {
         "sources": [
-            {"source": url, "max_magnitude_tenths": mag, "quake_count": count}
-            for url, mag, count in entries
+            {"source": url, "max_magnitude_raw": raw} for url, raw in entries
         ]
     }
 
@@ -142,18 +169,14 @@ def _mock_attest(vm, bodies, answer, statuses=None):
     statuses = statuses or {}
     for url, body in bodies.items():
         vm.mock_web(re.escape(url), {"status": statuses.get(url, 200), "body": body})
-    vm.mock_llm("extracting earthquake magnitudes", json.dumps(answer))
+    vm.mock_llm("transcribing earthquake magnitudes", json.dumps(answer))
 
 
-def _attest(vm, contract, policy_id, sources):
+def _attest(contract, policy_id):
     # Anyone may call; the caller only sets vm.sender beforehand and is
-    # recorded as attested_by. The tests leave the sender as the insurer
-    # from _create_policy unless they set it otherwise.
-    return contract.request_attestation(policy_id, sources)
-
-
-def _sources(*urls):
-    return ",".join(urls)
+    # recorded as attested_by. No URL is supplied: the sources are
+    # bound to the policy.
+    return contract.request_attestation(policy_id)
 
 
 # -- create_policy -------------------------------------------------------
@@ -182,6 +205,8 @@ def test_create_policy_stores_policy():
         assert policy["agreed_magnitude_tenths"] == 0
         assert policy["quake_count"] == 0
         assert policy["sources"] == []
+        assert policy["has_observation"] is False
+        assert policy["attempts"] == 0
         assert policy["created_at"] > 0
         assert policy["attested_at"] == 0
 
@@ -314,52 +339,177 @@ def test_request_attestation_before_window_end_reverts():
             contract, vm, insurer, beneficiary, window_start=FUTURE_START, window_end=FUTURE_END
         )
 
-        _mock_attest(
-            vm,
-            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
-        )
         with vm.expect_revert("[EXPECTED] policy window has not ended yet"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "ACTIVE"
 
 
-def test_request_attestation_rejects_fewer_than_two_sources():
-    vm = _setup()
-    with vm.activate():
-        contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
-
-        with vm.expect_revert("[EXPECTED] at least 2 source URLs are required"):
-            _attest(vm, contract, 1, URL_USGS)
-        with vm.expect_revert("[EXPECTED] at least 2 source URLs are required"):
-            _attest(vm, contract, 1, "")
-        assert contract.get_policy(1)["status"] == "ACTIVE"
-
-
-def test_request_attestation_rejects_more_than_three_sources():
-    vm = _setup()
-    with vm.activate():
-        contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
-
-        with vm.expect_revert("[EXPECTED] at most 3 source URLs, got 4"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC, URL_THIRD, URL_FOURTH))
-        assert contract.get_policy(1)["status"] == "ACTIVE"
-
-
-def test_request_attestation_rejects_unknown_policy_and_bad_url():
+def test_request_attestation_unknown_policy_reverts():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
         _create_policy(contract, vm, insurer, beneficiary)
 
         with vm.expect_revert("[EXPECTED] policy does not exist"):
-            _attest(vm, contract, 999, _sources(URL_USGS, URL_EMSC))
-        with vm.expect_revert("[EXPECTED] source URL must start with https://"):
-            _attest(vm, contract, 1, _sources("http://example.org/feed.json", URL_EMSC))
-        with vm.expect_revert("[EXPECTED] source URLs must be distinct"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_USGS))
+            _attest(contract, 999)
+        assert contract.get_policy(1)["status"] == "ACTIVE"
+
+
+# -- bound sources ---------------------------------------------------------
+
+
+def test_bound_sources_are_contract_built():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(contract, vm, insurer, beneficiary)
+        _mock_attest(
+            vm,
+            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
+        )
+
+        result = _attest(contract, 1)
+
+        assert result["status"] == "PAID"
+        # The stored sources are exactly the two contract-built bound
+        # URLs, USGS first and EMSC second, with the policy's own
+        # coordinates, radius, window, and magnitude filter.
+        assert contract.get_policy(1)["sources"] == [
+            "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson"
+            "&starttime=2026-12-01T00:00:00&endtime=2026-12-02T00:00:00"
+            "&minmagnitude=4.0&latitude=23.819&longitude=121.562&maxradiuskm=100",
+            "https://www.seismicportal.eu/fdsnws/event/1/query?format=json"
+            "&starttime=2026-12-01T00:00:00&endtime=2026-12-02T00:00:00"
+            "&minmagnitude=4.0&latitude=23.819&longitude=121.562&maxradius=0.900",
+        ]
+
+
+def test_altered_source_cannot_force_settlement():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        # An old window, so a below-threshold reading finalizes.
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
+        # A caller-controlled feed showing a huge quake exists, but
+        # the contract never reads it: settlement comes only from
+        # the bound catalogues, which show a quiet window.
+        altered = "https://example.org/fake-catalogue.json"
+        _mock_attest(
+            vm,
+            {
+                OLD_USGS: _fixture("usgs-quiet.json"),
+                OLD_EMSC: _fixture("usgs-quiet.json"),
+                altered: _feed("9.5"),
+            },
+            _answer((OLD_USGS, "null"), (OLD_EMSC, "null")),
+        )
+
+        result = _attest(contract, 1)
+
+        assert result["status"] == "NO_PAYOUT"
+        assert result["agreed_magnitude_tenths"] == 0
+        policy = contract.get_policy(1)
+        assert policy["sources"] == [OLD_USGS, OLD_EMSC]
+        assert policy["pool_balance"] == 5 * ONE_GEN
+
+
+def test_one_bound_source_failing_fails_closed():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(contract, vm, insurer, beneficiary)
+
+        # USGS temporarily unavailable: no settlement, even though
+        # EMSC loads and shows a qualifying quake.
+        _mock_attest(
+            vm,
+            {URL_USGS: "", URL_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((URL_EMSC, "6.4")),
+            statuses={URL_USGS: 503},
+        )
+        with vm.expect_revert("[TRANSIENT] USGS catalogue is temporarily unavailable"):
+            _attest(contract, 1)
+        assert contract.get_policy(1)["status"] == "ACTIVE"
+        assert contract.get_policy(1)["attempts"] == 0
+
+        # EMSC answering 404: also no settlement.
+        _mock_attest(
+            vm,
+            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: ""},
+            _answer((URL_USGS, "6.4")),
+            statuses={URL_EMSC: 404},
+        )
+        with vm.expect_revert("[EXTERNAL] EMSC catalogue request failed with status 404"):
+            _attest(contract, 1)
+        assert contract.get_policy(1)["status"] == "ACTIVE"
+
+        # An empty body from a bound source fails closed too.
+        _mock_attest(
+            vm,
+            {URL_USGS: "", URL_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((URL_EMSC, "6.4")),
+        )
+        with vm.expect_revert("[EXTERNAL] USGS catalogue returned an empty response"):
+            _attest(contract, 1)
+        assert contract.get_policy(1)["status"] == "ACTIVE"
+        assert contract.get_policy(1)["pool_balance"] == 5 * ONE_GEN
+
+
+# -- complete-evidence extraction ------------------------------------------
+
+
+def test_qualifying_event_beyond_entry_40_is_not_missed():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(contract, vm, insurer, beneficiary)
+        # 45 events per catalogue; the first 40 are all M4.5 and the
+        # qualifying M7.4 sits at entry 41. A truncated excerpt would
+        # miss it; the complete scan cannot.
+        magnitudes = ["4.5"] * 40 + ["7.4"] + ["4.5"] * 4
+        body = _feed(*magnitudes)
+        _mock_attest(
+            vm,
+            {URL_USGS: body, URL_EMSC: body},
+            _answer((URL_USGS, "7.4"), (URL_EMSC, "7.4")),
+        )
+
+        result = _attest(contract, 1)
+
+        assert result["status"] == "PAID"
+        assert result["agreed_magnitude_tenths"] == 74
+        assert result["quake_count"] == 45
+        assert contract.get_policy(1)["pool_balance"] == 0
+
+
+def test_scan_counts_only_numeric_magnitudes():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
+        # Null magnitudes are not events with a magnitude.
+        body = (
+            '{"features":['
+            '{"properties":{"mag":null}},'
+            '{"properties":{"mag":5.1}},'
+            '{"properties":{"mag":null}}]}'
+        )
+        _mock_attest(
+            vm,
+            {OLD_USGS: body, OLD_EMSC: body},
+            _answer((OLD_USGS, "5.1"), (OLD_EMSC, "5.1")),
+        )
+
+        result = _attest(contract, 1)
+
+        assert result["status"] == "NO_PAYOUT"
+        assert result["agreed_magnitude_tenths"] == 51
+        assert result["quake_count"] == 1
 
 
 # -- request_attestation: settlement --------------------------------------
@@ -373,10 +523,10 @@ def test_attestation_paid_path():
         _mock_attest(
             vm,
             {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
 
-        result = _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        result = _attest(contract, 1)
 
         assert result["policy_id"] == 1
         assert result["status"] == "PAID"
@@ -385,12 +535,14 @@ def test_attestation_paid_path():
         assert result["quake_count"] == 2
         assert result["sources_loaded"] == 2
         assert result["sources_failed"] == 0
+        assert result["attempts"] == 1
 
         policy = contract.get_policy(1)
         assert policy["status"] == "PAID"
         assert policy["agreed_magnitude_tenths"] == 64
         assert policy["quake_count"] == 2
         assert policy["sources"] == [URL_USGS, URL_EMSC]
+        assert policy["has_observation"] is True
         assert policy["attested_at"] > 0
         assert policy["attested_by"] == to_hex(insurer)
         # The pool is zeroed: the payout moved to the beneficiary.
@@ -405,13 +557,14 @@ def test_attestation_threshold_boundary_pays():
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
         _create_policy(contract, vm, insurer, beneficiary, threshold=60)
+        body = _feed("6.0", "5.1")
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 60, 1), (URL_EMSC, 60, 1)),
+            {URL_USGS: body, URL_EMSC: body},
+            _answer((URL_USGS, "6.0"), (URL_EMSC, "6.0")),
         )
 
-        result = _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        result = _attest(contract, 1)
 
         # Exactly at the threshold pays.
         assert result["status"] == "PAID"
@@ -423,14 +576,18 @@ def test_attestation_no_payout_path():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
+        # An old window: past the finalize wait, so a below-threshold
+        # reading settles as NO_PAYOUT.
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-m5.1.json"), URL_EMSC: _fixture("emsc-m5.1.json")},
-            _answer((URL_USGS, 51, 2), (URL_EMSC, 51, 2)),
+            {OLD_USGS: _fixture("usgs-m5.1.json"), OLD_EMSC: _fixture("emsc-m5.1.json")},
+            _answer((OLD_USGS, "5.1"), (OLD_EMSC, "5.1")),
         )
 
-        result = _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        result = _attest(contract, 1)
 
         assert result["status"] == "NO_PAYOUT"
         assert result["outcome"] == "NO_PAYOUT"
@@ -440,6 +597,7 @@ def test_attestation_no_payout_path():
         policy = contract.get_policy(1)
         assert policy["status"] == "NO_PAYOUT"
         assert policy["agreed_magnitude_tenths"] == 51
+        assert policy["attested_at"] > 0
         # The funds stay locked in the policy.
         assert policy["pool_balance"] == 5 * ONE_GEN
         stats = contract.stats()
@@ -452,14 +610,16 @@ def test_attestation_quiet_window_is_no_payout():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-quiet.json"), URL_EMSC: _fixture("usgs-quiet.json")},
-            _answer((URL_USGS, 0, 0), (URL_EMSC, 0, 0)),
+            {OLD_USGS: _fixture("usgs-quiet.json"), OLD_EMSC: _fixture("usgs-quiet.json")},
+            _answer((OLD_USGS, "null"), (OLD_EMSC, "null")),
         )
 
-        result = _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        result = _attest(contract, 1)
 
         assert result["status"] == "NO_PAYOUT"
         assert result["agreed_magnitude_tenths"] == 0
@@ -471,93 +631,90 @@ def test_attestation_min_across_sources_rules():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            # USGS reads 6.4, EMSC reads 5.9: the minimum, 5.9, decides.
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 59, 2)),
+            {OLD_USGS: _fixture("usgs-m6.4.json"), OLD_EMSC: _fixture("emsc-m5.1.json")},
+            # USGS reads 6.4, EMSC reads 5.1: the minimum, 5.1, decides.
+            _answer((OLD_USGS, "6.4"), (OLD_EMSC, "5.1")),
         )
 
-        result = _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        result = _attest(contract, 1)
 
         assert result["status"] == "NO_PAYOUT"
-        assert result["agreed_magnitude_tenths"] == 59
+        assert result["agreed_magnitude_tenths"] == 51
         assert contract.get_policy(1)["pool_balance"] == 5 * ONE_GEN
 
 
-def test_attestation_one_source_failing_still_settles():
+def test_below_threshold_observation_then_finalize():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        # Window ended 5 days before warp: inside the finalize wait.
+        _create_policy(contract, vm, insurer, beneficiary)
+        _mock_attest(
+            vm,
+            {URL_USGS: _fixture("usgs-m5.1.json"), URL_EMSC: _fixture("emsc-m5.1.json")},
+            _answer((URL_USGS, "5.1"), (URL_EMSC, "5.1")),
+        )
+
+        result = _attest(contract, 1)
+
+        # Only an observation: still ACTIVE, funds still locked.
+        assert result["outcome"] == "OBSERVED"
+        assert result["status"] == "ACTIVE"
+        assert result["attempts"] == 1
+        policy = contract.get_policy(1)
+        assert policy["status"] == "ACTIVE"
+        assert policy["agreed_magnitude_tenths"] == 51
+        assert policy["has_observation"] is True
+        assert policy["attested_at"] == 0
+        assert policy["pool_balance"] == 5 * ONE_GEN
+
+        # Past window end + 7 days, the same reading finalizes.
+        vm.warp("2026-12-10T00:00:00Z")
+        _mock_attest(
+            vm,
+            {URL_USGS: _fixture("usgs-m5.1.json"), URL_EMSC: _fixture("emsc-m5.1.json")},
+            _answer((URL_USGS, "5.1"), (URL_EMSC, "5.1")),
+        )
+        result = _attest(contract, 1)
+
+        assert result["outcome"] == "NO_PAYOUT"
+        assert result["status"] == "NO_PAYOUT"
+        assert result["attempts"] == 2
+        assert contract.get_policy(1)["attested_at"] > 0
+        assert contract.get_policy(1)["pool_balance"] == 5 * ONE_GEN
+
+
+def test_observation_then_revised_feed_pays():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
         _create_policy(contract, vm, insurer, beneficiary)
         _mock_attest(
             vm,
-            {
-                URL_USGS: _fixture("usgs-m6.4.json"),
-                URL_EMSC: _fixture("emsc-m6.4.json"),
-                URL_THIRD: "",
-            },
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
-            statuses={URL_THIRD: 404},
+            {URL_USGS: _fixture("usgs-m5.1.json"), URL_EMSC: _fixture("emsc-m5.1.json")},
+            _answer((URL_USGS, "5.1"), (URL_EMSC, "5.1")),
         )
+        assert _attest(contract, 1)["outcome"] == "OBSERVED"
+        assert contract.get_policy(1)["status"] == "ACTIVE"
 
-        result = _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC, URL_THIRD))
+        # The catalogues revise the event upward; the retry pays.
+        _mock_attest(
+            vm,
+            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
+        )
+        result = _attest(contract, 1)
 
+        assert result["outcome"] == "PAID"
         assert result["status"] == "PAID"
-        assert result["sources_loaded"] == 2
-        assert result["sources_failed"] == 1
-        assert contract.get_policy(1)["status"] == "PAID"
-
-
-def test_attestation_two_sources_failing_is_external():
-    vm = _setup()
-    with vm.activate():
-        contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
-        _mock_attest(
-            vm,
-            {URL_USGS: "", URL_EMSC: "", URL_THIRD: _fixture("usgs-m6.4.json")},
-            _answer((URL_THIRD, 64, 2)),
-            statuses={URL_USGS: 404, URL_EMSC: 404},
-        )
-
-        with vm.expect_revert("[EXTERNAL] fewer than two sources loaded"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC, URL_THIRD))
-        assert contract.get_policy(1)["status"] == "ACTIVE"
-
-
-def test_attestation_transient_failure():
-    vm = _setup()
-    with vm.activate():
-        contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
-        _mock_attest(
-            vm,
-            {URL_USGS: "", URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_EMSC, 64, 2)),
-            statuses={URL_USGS: 503},
-        )
-
-        with vm.expect_revert("[TRANSIENT]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
-        assert contract.get_policy(1)["status"] == "ACTIVE"
-
-
-def test_attestation_empty_body_counts_as_failed():
-    vm = _setup()
-    with vm.activate():
-        contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
-        _mock_attest(
-            vm,
-            {URL_USGS: "", URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_EMSC, 64, 2)),
-        )
-
-        with vm.expect_revert("[EXTERNAL] fewer than two sources loaded"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
-        assert contract.get_policy(1)["status"] == "ACTIVE"
+        assert result["attempts"] == 2
+        assert contract.get_policy(1)["pool_balance"] == 0
+        assert contract.stats()["total_paid"] == 5 * ONE_GEN
 
 
 def test_double_attestation_reverts():
@@ -568,29 +725,31 @@ def test_double_attestation_reverts():
         _mock_attest(
             vm,
             {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
 
         with vm.expect_revert("[EXPECTED] policy is not active"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
 
 def test_attestation_after_no_payout_reverts():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-m5.1.json"), URL_EMSC: _fixture("emsc-m5.1.json")},
-            _answer((URL_USGS, 51, 2), (URL_EMSC, 51, 2)),
+            {OLD_USGS: _fixture("usgs-m5.1.json"), OLD_EMSC: _fixture("emsc-m5.1.json")},
+            _answer((OLD_USGS, "5.1"), (OLD_EMSC, "5.1")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "NO_PAYOUT"
 
         with vm.expect_revert("[EXPECTED] policy is not active"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
 
 # -- consensus agreement -------------------------------------------------
@@ -604,9 +763,9 @@ def test_validator_agrees_with_leader():
         _mock_attest(
             vm,
             {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
 
         # Replays the captured validator with the same mocks.
         assert vm.run_validator() is True
@@ -620,15 +779,15 @@ def test_validator_disagrees_on_magnitude():
         _mock_attest(
             vm,
             {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
 
-        # The validator reads the EMSC maximum as 6.3 instead of 6.4.
+        # The validator's EMSC feed was revised down to 6.3.
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 63, 2)),
+            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _feed("6.3", "5.1")},
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.3")),
         )
 
         assert vm.run_validator() is False
@@ -642,15 +801,16 @@ def test_validator_disagrees_on_quake_count():
         _mock_attest(
             vm,
             {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
 
         # The validator counts three quakes on both feeds, not two.
+        body = _feed("6.4", "5.1", "4.5")
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 3), (URL_EMSC, 64, 3)),
+            {URL_USGS: body, URL_EMSC: body},
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
 
         assert vm.run_validator() is False
@@ -664,16 +824,16 @@ def test_validator_disagrees_when_a_source_fails_for_it():
         _mock_attest(
             vm,
             {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
 
-        # The validator sees the EMSC feed as gone, so it cannot load
-        # two sources and its round fails where the leader's succeeded.
+        # The validator sees the EMSC catalogue as gone, so its round
+        # fails closed where the leader's succeeded.
         _mock_attest(
             vm,
             {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: ""},
-            _answer((URL_USGS, 64, 2)),
+            _answer((URL_USGS, "6.4")),
             statuses={URL_EMSC: 404},
         )
 
@@ -696,64 +856,81 @@ def test_bad_model_answers_are_llm_errors():
         # The answer is not a JSON object at all.
         _mock_attest(vm, bodies, "not an object")
         with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
         # No sources list.
         _mock_attest(vm, bodies, {"max_magnitude_tenths": 64})
         with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
-        # A magnitude as a string.
-        _mock_attest(vm, bodies, {"sources": [{"source": URL_USGS, "max_magnitude_tenths": "64", "quake_count": 2}, {"source": URL_EMSC, "max_magnitude_tenths": 64, "quake_count": 2}]})
+        # A magnitude token that is not a string.
+        _mock_attest(vm, bodies, {"sources": [{"source": URL_USGS, "max_magnitude_raw": 6.4}, {"source": URL_EMSC, "max_magnitude_raw": "6.4"}]})
         with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
-        # A magnitude outside 0..100 tenths.
-        _mock_attest(vm, bodies, _answer((URL_USGS, 101, 2), (URL_EMSC, 64, 2)))
+        # A transcribed maximum below the catalogue's true maximum:
+        # the complete scan knows better, so the round fails closed.
+        _mock_attest(vm, bodies, _answer((URL_USGS, "5.1"), (URL_EMSC, "6.4")))
         with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
-        # A negative magnitude.
-        _mock_attest(vm, bodies, _answer((URL_USGS, -1, 2), (URL_EMSC, 64, 2)))
+        # A transcribed maximum above anything in the catalogue.
+        _mock_attest(vm, bodies, _answer((URL_USGS, "9.9"), (URL_EMSC, "6.4")))
         with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
-        # A magnitude as a boolean.
-        _mock_attest(vm, bodies, {"sources": [{"source": URL_USGS, "max_magnitude_tenths": True, "quake_count": 2}, {"source": URL_EMSC, "max_magnitude_tenths": 64, "quake_count": 2}]})
+        # "null" where the catalogue does show magnitudes.
+        _mock_attest(vm, bodies, _answer((URL_USGS, "null"), (URL_EMSC, "6.4")))
         with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
-        # A negative quake count.
-        _mock_attest(vm, bodies, _answer((URL_USGS, 64, -1), (URL_EMSC, 64, 2)))
+        # No entry for a bound source.
+        _mock_attest(vm, bodies, _answer((URL_USGS, "6.4")))
         with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
-        # No entry for a loaded source.
-        _mock_attest(vm, bodies, _answer((URL_USGS, 64, 2)))
-        with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
-
-        # An entry for a source that was never requested is dropped,
-        # so the loaded source is still missing its entry.
+        # An entry for a source that is not bound is dropped, so the
+        # bound source is still missing its entry.
         _mock_attest(
             vm,
             bodies,
-            {"sources": [{"source": URL_USGS, "max_magnitude_tenths": 64, "quake_count": 2}, {"source": URL_THIRD, "max_magnitude_tenths": 64, "quake_count": 2}]},
+            {"sources": [{"source": URL_USGS, "max_magnitude_raw": "6.4"}, {"source": "https://example.org/feed.json", "max_magnitude_raw": "6.4"}]},
         )
         with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+            _attest(contract, 1)
 
+        assert contract.get_policy(1)["status"] == "ACTIVE"
+        assert contract.get_policy(1)["attempts"] == 0
+
+
+def test_model_reporting_magnitude_on_quiet_feed_is_llm_error():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
+        _mock_attest(
+            vm,
+            {OLD_USGS: _fixture("usgs-quiet.json"), OLD_EMSC: _fixture("usgs-quiet.json")},
+            _answer((OLD_USGS, "7.4"), (OLD_EMSC, "null")),
+        )
+
+        with vm.expect_revert("[LLM_ERROR]"):
+            _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "ACTIVE"
 
 
 # -- cancel_policy ---------------------------------------------------------
 
 
-def test_cancel_policy_happy_path():
+def test_cancel_policy_before_coverage_starts():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=LATER_START, window_end=LATER_END
+        )
 
         vm.sender = insurer
         result = contract.cancel_policy(1)
@@ -765,11 +942,28 @@ def test_cancel_policy_happy_path():
         assert policy["pool_balance"] == 0
 
 
+def test_cancel_policy_after_coverage_starts_reverts():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        # Default window started 2026-12-01, before the warp: coverage
+        # is already under way, so the insurer cannot pull it back.
+        _create_policy(contract, vm, insurer, beneficiary)
+
+        vm.sender = insurer
+        with vm.expect_revert("[EXPECTED] policy cannot be cancelled once coverage has started"):
+            contract.cancel_policy(1)
+        assert contract.get_policy(1)["status"] == "ACTIVE"
+        assert contract.get_policy(1)["pool_balance"] == 5 * ONE_GEN
+
+
 def test_cancel_policy_only_by_insurer():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=LATER_START, window_end=LATER_END
+        )
 
         vm.sender = stranger
         with vm.expect_revert("[EXPECTED] only the insurer can cancel a policy"):
@@ -788,9 +982,9 @@ def test_cancel_policy_after_settlement_reverts():
         _mock_attest(
             vm,
             {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "PAID"
 
         vm.sender = insurer
@@ -802,7 +996,9 @@ def test_cancel_policy_twice_and_unknown_reverts():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(contract, vm, insurer, beneficiary)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=LATER_START, window_end=LATER_END
+        )
 
         vm.sender = insurer
         contract.cancel_policy(1)
@@ -820,7 +1016,8 @@ def test_expire_policy_happy_path():
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
         _create_policy(
-            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+            contract, vm, insurer, beneficiary,
+            window_start=VERY_OLD_START, window_end=VERY_OLD_END,
         )
 
         vm.sender = stranger
@@ -838,14 +1035,15 @@ def test_expire_policy_after_no_payout():
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
         _create_policy(
-            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+            contract, vm, insurer, beneficiary,
+            window_start=VERY_OLD_START, window_end=VERY_OLD_END,
         )
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-m5.1.json"), URL_EMSC: _fixture("emsc-m5.1.json")},
-            _answer((URL_USGS, 51, 2), (URL_EMSC, 51, 2)),
+            {VERY_OLD_USGS: _fixture("usgs-m5.1.json"), VERY_OLD_EMSC: _fixture("emsc-m5.1.json")},
+            _answer((VERY_OLD_USGS, "5.1"), (VERY_OLD_EMSC, "5.1")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "NO_PAYOUT"
 
         vm.sender = stranger
@@ -863,11 +1061,20 @@ def test_expire_policy_too_early_reverts():
         _create_policy(
             contract, vm, insurer, beneficiary, window_start=WINDOW_START, window_end=RECENT_END
         )
+        # Even the old window (ended 16 days before warp) cannot
+        # expire yet: expiry opens 30 days after the window ends, so
+        # the finalize window is never cut off.
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
 
         vm.sender = stranger
         with vm.expect_revert("[EXPECTED] policy cannot expire yet"):
             contract.expire_policy(1)
+        with vm.expect_revert("[EXPECTED] policy cannot expire yet"):
+            contract.expire_policy(2)
         assert contract.get_policy(1)["status"] == "ACTIVE"
+        assert contract.get_policy(2)["status"] == "ACTIVE"
 
 
 def test_expire_paid_or_cancelled_policy_reverts():
@@ -875,17 +1082,18 @@ def test_expire_paid_or_cancelled_policy_reverts():
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
         _create_policy(
-            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+            contract, vm, insurer, beneficiary,
+            window_start=VERY_OLD_START, window_end=VERY_OLD_END,
         )
         _create_policy(
-            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+            contract, vm, insurer, beneficiary, window_start=LATER_START, window_end=LATER_END
         )
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
+            {VERY_OLD_USGS: _fixture("usgs-m6.4.json"), VERY_OLD_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((VERY_OLD_USGS, "6.4"), (VERY_OLD_EMSC, "6.4")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "PAID"
 
         vm.sender = insurer
@@ -909,22 +1117,25 @@ def test_views_and_stats():
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
         _create_policy(contract, vm, insurer, beneficiary)
-        _create_policy(contract, vm, insurer, beneficiary, payout_gen=3)
         _create_policy(
-            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+            contract, vm, insurer, beneficiary, payout_gen=3,
+            window_start=OLD_START, window_end=OLD_END,
+        )
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=LATER_START, window_end=LATER_END
         )
         _mock_attest(
             vm,
             {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((URL_USGS, 64, 2), (URL_EMSC, 64, 2)),
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
-        _attest(vm, contract, 1, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 1)
         _mock_attest(
             vm,
-            {URL_USGS: _fixture("usgs-m5.1.json"), URL_EMSC: _fixture("emsc-m5.1.json")},
-            _answer((URL_USGS, 51, 2), (URL_EMSC, 51, 2)),
+            {OLD_USGS: _fixture("usgs-m5.1.json"), OLD_EMSC: _fixture("emsc-m5.1.json")},
+            _answer((OLD_USGS, "5.1"), (OLD_EMSC, "5.1")),
         )
-        _attest(vm, contract, 2, _sources(URL_USGS, URL_EMSC))
+        _attest(contract, 2)
         vm.sender = insurer
         contract.cancel_policy(3)
 

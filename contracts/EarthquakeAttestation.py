@@ -10,46 +10,59 @@ out when, inside the window and the radius, an earthquake at or above
 the threshold happened — no claim form, no adjuster, no argument about
 whether the ground shook hard enough.
 
+The evidence sources are bound to the policy. The contract itself
+builds the two catalogue query URLs — USGS FDSN first, EMSC FDSN
+second — from the policy's stored coordinates, radius, threshold, and
+window, and request_attestation takes no URL from the caller. Nobody
+can settle a policy with an arbitrary or misleading feed: not a query
+for another place, not a wider radius, not a different window, not a
+feed the caller controls. Both bound catalogues must load for a round
+to settle; if either cannot be fetched, the round fails closed, the
+policy stays ACTIVE, and no money moves.
+
 Why consensus: whether a qualifying quake happened is a fact published
 on public seismic catalogues, but any single catalogue can revise a
 magnitude after the fact, can list a different event under a similar
 place name, or can be read wrong by one model call. The insurer wants
 the lowest defensible magnitude, the insured the highest, so neither
 side's word can settle it. The leader and each validator independently
-fetch the same two or three catalogue feeds (USGS FDSN and/or EMSC
-FDSN) and extract one maximum magnitude per feed, and the round only
-finalizes when both sides agree on the agreed magnitude, the quake
-count, and how many sources loaded — exactly.
+fetch the same two bound catalogue feeds, and the round only finalizes
+when both sides agree on the agreed magnitude, the quake count, and
+how many sources loaded — exactly.
 
-The agreed magnitude is the MINIMUM across the loaded sources' maxima,
-computed by deterministic code, never copied from model output. The
-minimum is the conservative reading: a payout requires every loaded
-catalogue to agree the threshold was reached, so a single feed
-overstating a magnitude cannot trigger a payout on its own. The agreed
-quake count is likewise the minimum across the loaded sources' counts.
-The model only extracts per-source maxima and counts from bounded
-excerpts; the settlement math is deterministic code.
+Extraction processes the complete evidence. Catalogue feeds are heavy
+JSON documents and a busy window can list dozens of events, so the
+contract scans every magnitude entry in each feed itself, in
+deterministic code: the per-source maximum and count are computed
+over the whole response, never over a truncated excerpt, so a
+qualifying event beyond the fortieth entry cannot be missed. The
+model's job is narrower — it transcribes the largest magnitude token
+from an excerpt built around the largest entries — and the round
+fails closed unless the transcription matches the contract's own
+scan. The agreed magnitude is the MINIMUM across the two catalogues'
+maxima, computed by deterministic code, never copied from model
+output: a payout requires every bound catalogue to agree the
+threshold was reached, so a single feed overstating a magnitude
+cannot trigger a payout on its own. The agreed quake count is
+likewise the minimum across the two catalogues' counts.
 
-Settlement is deterministic too. An agreed magnitude at or above the
-threshold pays the locked payout to the beneficiary (the insured); a
-lower agreed magnitude leaves the policy NO_PAYOUT with the funds
-still locked. Either way one attestation record is stored in the
-policy itself — agreed magnitude, quake count, sources checked, and
-verification time — so a reader can audit exactly what the payout was
-based on.
+Settlement is deterministic. An agreed magnitude at or above the
+threshold pays the locked payout to the beneficiary (the insured) at
+once. A below-threshold reading only records an observation and
+leaves the policy ACTIVE while catalogue data settles (before window
+end + 7 days), so it can be retried after a revision or a late
+report; from window end + 7 days it settles the policy as NO_PAYOUT
+with the funds still locked. Either way the attestation record is
+stored in the policy itself — agreed magnitude, quake count, the
+bound sources checked, and verification time — so a reader can audit
+exactly what the payout was based on.
 
-Catalogue feeds are heavy JSON documents: a USGS GeoJSON response for
-a busy window can run to hundreds of kilobytes, and the magnitudes sit
-deep inside the features array, so the judge does not read the page
-head — it cuts bounded slices around each "mag" key and the model
-reads those slices. A source that answers with any 2xx status counts
-as loaded; a feed that returns 202 with a full body is readable
-evidence.
-
-A policy that never gets attested is not money lost: the insurer can
-cancel it while it is active, or reclaim the locked funds once 7 days
-have passed since the window ended. A NO_PAYOUT policy can likewise
-be expired after that wait, so funds are never locked forever.
+Cancellation is only possible before coverage starts. Once the
+window has begun the insurer cannot pull the cover back — that is
+exactly when a covered loss may already have happened. A policy that
+is never attested is not money lost forever: from window end + 30
+days anyone can expire an ACTIVE or NO_PAYOUT policy and the locked
+funds return to the insurer.
 """
 
 import json
@@ -75,6 +88,8 @@ ONE_GEN = u256(10**18)
 # Largest whole-GEN payout that still fits in u256 atto GEN.
 MAX_PAYOUT_GEN = (2**256 - 1) // 10**18
 
+SECONDS_PER_DAY = u256(86400)
+
 # Bounds on a policy. Latitude/longitude are integer microdegrees:
 # latitude -90_000_000..90_000_000, longitude -180_000_000..180_000_000.
 MIN_LAT_MICRO = -90000000
@@ -87,26 +102,38 @@ MAX_RADIUS_KM = u256(1000)
 # one insures; above M9.5 is a once-a-century event no pool prices.
 MIN_THRESHOLD_TENTHS = u256(30)
 MAX_THRESHOLD_TENTHS = u256(95)
-# Magnitudes are reported in tenths, 0..100 (M0.0..M10.0).
-MAX_MAGNITUDE_TENTHS = 100
+# Scanned magnitudes outside this band are not catalogue magnitudes
+# (a stray number under a "mag" key in some other context) and are
+# not counted as events.
+MIN_MAGNITUDE_TENTHS = -100
+MAX_MAGNITUDE_TENTHS = 120
 
-MIN_SOURCES = 2
-MAX_SOURCES = 3
-MAX_URL_CHARS = 500
+# The two bound catalogues, always in this order: USGS FDSN first,
+# EMSC FDSN second. Both must load; there is no one-feed payout.
+SOURCES_REQUIRED = 2
+# The bound query filters magnitudes two whole magnitudes below the
+# policy threshold, so near-threshold readings are still recorded
+# while the response size stays bounded. The filter is derived from
+# the policy, never supplied by the caller.
+MIN_MAGNITUDE_MARGIN_TENTHS = 20
 
-# Bounded extraction (see _extract_relevant): the judge cuts one
-# slice around each "mag" key instead of reading the page head, and
-# caps how many slices one source may contribute, so the prompt stays
-# bounded no matter how many events the feed lists.
-EXTRACT_MAX_MAGS = 40
+# Bounded excerpt for the model (see _extract_excerpt): the contract
+# scans the complete feed itself, and the excerpt only has to show
+# the largest entries so the model can transcribe the maximum token
+# in context. The cap bounds the prompt, never the evidence.
+EXTRACT_MAX_SLICES = 10
 EXTRACT_SLICE_LEAD_CHARS = 40
 EXTRACT_SLICE_TAIL_CHARS = 160
-MAX_PAGE_CHARS = 6000
+MAX_EXCERPT_CHARS = 6000
 
-# After the window ends plus this long, an unattested or NO_PAYOUT
-# policy is treated as expired and the insurer can reclaim the locked
-# payout: 7 days.
-EXPIRE_WAIT_SECONDS = u256(604800)
+# A below-threshold attestation finalizes as NO_PAYOUT only from
+# window end + 7 days; before that it records an observation and the
+# policy stays ACTIVE for a retry once catalogue data settles.
+FINALIZE_WAIT_SECONDS = u256(7 * 86400)
+# From window end + 30 days an ACTIVE or NO_PAYOUT policy can be
+# expired and the locked payout refunded, so funds are never locked
+# forever and the finalize window is never cut off by an expiry.
+EXPIRE_WAIT_SECONDS = u256(30 * 86400)
 
 POLICY_ACTIVE = "ACTIVE"
 POLICY_PAID = "PAID"
@@ -116,6 +143,7 @@ POLICY_EXPIRED = "EXPIRED"
 
 OUTCOME_PAID = "PAID"
 OUTCOME_NO_PAYOUT = "NO_PAYOUT"
+OUTCOME_OBSERVED = "OBSERVED"
 
 
 @allow_storage
@@ -140,12 +168,19 @@ class Policy:
     window_start: u256
     window_end: u256
     status: str
-    # Agreed attestation record, 0 / empty until the first attestation.
+    # Latest attestation record (observation or settlement), 0 / empty
+    # until the first attestation round finalizes.
     agreed_magnitude_tenths: u256
     quake_count: u256
-    # Sources actually checked, joined with "\n".
+    # The bound sources the latest round checked, joined with "\n":
+    # always the contract-built USGS and EMSC query URLs.
     sources: str
+    has_observation: u256
+    attempts: u256
+    last_attempt_at: u256
     created_at: u256
+    # Settlement time (PAID or final NO_PAYOUT); 0 while the policy
+    # has only observations.
     attested_at: u256
     attested_by: Address
 
@@ -235,58 +270,6 @@ def _as_address(value, label: str) -> Address:
         raise gl.vm.UserError("[EXPECTED] " + label + " is not a valid address")
 
 
-def _clean_url(url: str) -> str:
-    """Validate one catalogue source URL. HTTPS only, no credentials,
-    no explicit port, no whitespace, and a dotted DNS hostname (never
-    an IP literal). URL syntax alone never makes a source trustworthy
-    — that is the requester's choice, and the attestation records
-    exactly which sources the magnitude came from."""
-    text = str(url).strip()
-    if len(text) == 0:
-        _fail(ERR_EXPECTED, "source URL must not be empty")
-    if len(text) > MAX_URL_CHARS:
-        _fail(ERR_EXPECTED, "source URL must be " + str(MAX_URL_CHARS) + " characters or fewer")
-    if not text.startswith("https://"):
-        _fail(ERR_EXPECTED, "source URL must start with https://")
-    if text != "".join(text.split()):
-        _fail(ERR_EXPECTED, "source URL must not contain whitespace")
-    rest = text[len("https://"):]
-    authority_end = len(rest)
-    for separator in ("/", "?", "#"):
-        found = rest.find(separator)
-        if found >= 0 and found < authority_end:
-            authority_end = found
-    authority = rest[:authority_end]
-    if len(authority) == 0:
-        _fail(ERR_EXPECTED, "source URL has no host")
-    if "@" in authority:
-        _fail(ERR_EXPECTED, "source URL must not contain credentials")
-    if ":" in authority:
-        _fail(ERR_EXPECTED, "source URL must not contain a port")
-    host = authority.lower()
-    if "." not in host:
-        _fail(ERR_EXPECTED, "source URL host must be a dotted domain")
-    return text
-
-
-def _parse_sources(sources: str) -> list:
-    """Split the comma-separated sources argument. The CLI passes
-    strings, numbers and booleans only — a list has to go through a
-    deploy script — so the public shape is one string and the splitting
-    happens here. Fewer than 2 or more than 3 sources revert: an
-    attestation on a single feed is not an attestation."""
-    parsed = [part.strip() for part in str(sources).split(",")]
-    parsed = [part for part in parsed if part != ""]
-    if len(parsed) < MIN_SOURCES:
-        _fail(ERR_EXPECTED, "at least " + str(MIN_SOURCES) + " source URLs are required")
-    if len(parsed) > MAX_SOURCES:
-        _fail(ERR_EXPECTED, "at most " + str(MAX_SOURCES) + " source URLs, got " + str(len(parsed)))
-    cleaned = [_clean_url(url) for url in parsed]
-    if len(set(cleaned)) != len(cleaned):
-        _fail(ERR_EXPECTED, "source URLs must be distinct")
-    return cleaned
-
-
 def _min_int(values: list) -> int:
     """Minimum of a non-empty list of ints, in deterministic code."""
     best = values[0]
@@ -328,65 +311,291 @@ def _leader_error_is_agreeable(leaders_res, judge) -> bool:
     return False
 
 
-def _extract_relevant(text: str) -> str:
-    """Cut bounded slices out of a catalogue feed, around each magnitude.
+# --------------------------------------------------------------------------
+# Bound source construction. The two catalogue query URLs are built
+# here from the policy's stored fields — coordinates, radius,
+# threshold, window — and nowhere else. request_attestation takes no
+# URL from the caller, so an attestation round can only ever read
+# these two queries for this policy.
+# --------------------------------------------------------------------------
+def _format_micro(micro) -> str:
+    """Integer microdegrees as a decimal degree string: 23819000 ->
+    "23.819", -33680000 -> "-33.68", 0 -> "0"."""
+    value = int(micro)
+    sign = ""
+    if value < 0:
+        sign = "-"
+        value = -value
+    whole = value // 1000000
+    frac = value % 1000000
+    if frac == 0:
+        return sign + str(whole)
+    frac_text = str(frac)
+    while len(frac_text) < 6:
+        frac_text = "0" + frac_text
+    while frac_text.endswith("0"):
+        frac_text = frac_text[: len(frac_text) - 1]
+    return sign + str(whole) + "." + frac_text
 
-    USGS GeoJSON and EMSC JSON both carry magnitudes under a "mag" key
-    (USGS features carry properties.mag, EMSC the same shape), and a
-    busy window can list dozens of events spread over hundreds of
-    kilobytes — the first MAX_PAGE_CHARS are mostly metadata, query
-    echo, and the first feature or two, so a judge that only reads the
-    page head can miss the largest event entirely. The extraction is a
-    pure function of the page text, so leader and validator cut the
-    identical excerpt.
 
-    One slice per "mag" (or "magnitude") occurrence, capped at
-    EXTRACT_MAX_MAGS slices: each slice holds the magnitude value and
-    the place and time next to it. The header states how many magnitude
-    entries the feed holds in total, so a truncated excerpt still lets
-    the model report the true count. When the feed holds no magnitude
-    at all — an empty feature list — the page head is returned instead,
-    so the model can see the empty list and report zero.
+def _civil_from_days(days: int) -> tuple:
+    """(year, month, day) for a count of days since 1970-01-01, in
+    deterministic integer arithmetic (the civil-from-days algorithm),
+    so every validator formats the same date."""
+    z = days + 719468
+    era = (z if z >= 0 else z - 146096) // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    year = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    day = doy - (153 * mp + 2) // 5 + 1
+    month = mp + 3 if mp < 10 else mp - 9
+    if month <= 2:
+        year = year + 1
+    return (year, month, day)
+
+
+def _pad2(value: int) -> str:
+    text = str(value)
+    if len(text) < 2:
+        text = "0" + text
+    return text
+
+
+def _iso_utc(unix_seconds) -> str:
+    """Unix seconds as an FDSN timestamp: "2024-04-02T23:00:00"."""
+    total = int(unix_seconds)
+    days = total // 86400
+    rem = total - days * 86400
+    year, month, day = _civil_from_days(days)
+    year_text = str(year)
+    while len(year_text) < 4:
+        year_text = "0" + year_text
+    hour = rem // 3600
+    minute = (rem - hour * 3600) // 60
+    second = rem - hour * 3600 - minute * 60
+    return (
+        year_text + "-" + _pad2(month) + "-" + _pad2(day)
+        + "T" + _pad2(hour) + ":" + _pad2(minute) + ":" + _pad2(second)
+    )
+
+
+def _format_tenths(tenths: int) -> str:
+    """Tenths as a one-decimal string: 50 -> "5.0", 5 -> "0.5"."""
+    return str(tenths // 10) + "." + str(tenths % 10)
+
+
+def _radius_degrees(radius_km) -> str:
+    """Policy radius in degrees for the EMSC maxradius parameter,
+    which is measured in degrees, not kilometres (maxradiuskm is not
+    an EMSC parameter and returns HTTP 400). Converted at 111 km per
+    degree and rounded up to milli-degrees, so the EMSC circle always
+    covers at least the policy radius: 100 km -> "0.900"."""
+    milli = int(radius_km) * 9
+    frac_text = str(milli % 1000)
+    while len(frac_text) < 3:
+        frac_text = "0" + frac_text
+    return str(milli // 1000) + "." + frac_text
+
+
+def _source_urls(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end) -> list:
+    """The two bound catalogue query URLs for one policy, in fixed
+    order: USGS FDSN first, EMSC FDSN second.
+
+    Location, radius, time window, and the minimum-magnitude filter
+    all come from the policy. The filter sits two whole magnitudes
+    below the threshold so near-threshold readings are recorded
+    while the response stays bounded; it can never hide a qualifying
+    event, because every event at or above the threshold is also at
+    or above the filter.
     """
-    anchors = ('"mag":', '"magnitude":')
-    positions = []
-    for anchor in anchors:
+    lat = _format_micro(lat_micro)
+    lon = _format_micro(lon_micro)
+    start = _iso_utc(window_start)
+    end = _iso_utc(window_end)
+    min_tenths = int(threshold_tenths) - MIN_MAGNITUDE_MARGIN_TENTHS
+    if min_tenths < 0:
+        min_tenths = 0
+    min_magnitude = _format_tenths(min_tenths)
+    usgs = (
+        "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson"
+        + "&starttime=" + start
+        + "&endtime=" + end
+        + "&minmagnitude=" + min_magnitude
+        + "&latitude=" + lat
+        + "&longitude=" + lon
+        + "&maxradiuskm=" + str(int(radius_km))
+    )
+    emsc = (
+        "https://www.seismicportal.eu/fdsnws/event/1/query?format=json"
+        + "&starttime=" + start
+        + "&endtime=" + end
+        + "&minmagnitude=" + min_magnitude
+        + "&latitude=" + lat
+        + "&longitude=" + lon
+        + "&maxradius=" + _radius_degrees(radius_km)
+    )
+    return [usgs, emsc]
+
+
+# --------------------------------------------------------------------------
+# Complete-evidence extraction. The contract scans every magnitude
+# entry in a feed itself; the excerpt shown to the model is built
+# around the largest entries and only bounds the prompt.
+# --------------------------------------------------------------------------
+def _token_tenths(token: str):
+    """Parse one magnitude token into tenths, or None.
+
+    The token is copied exactly as printed ("7.4", "-0.5", "10");
+    rounding is to the nearest tenth, halves away from zero, in
+    deterministic code. A token that is not a plain signed decimal
+    returns None.
+    """
+    if not isinstance(token, str):
+        return None
+    text = token.strip()
+    if len(text) == 0:
+        return None
+    sign = 1
+    if text[0] == "-":
+        sign = -1
+        text = text[1:]
+    elif text[0] == "+":
+        text = text[1:]
+    if len(text) == 0:
+        return None
+    dot = text.find(".")
+    if dot == -1:
+        whole_text = text
+        frac_text = ""
+    else:
+        whole_text = text[:dot]
+        frac_text = text[dot + 1:]
+        if len(frac_text) == 0:
+            return None
+    if len(whole_text) == 0:
+        return None
+    for ch in whole_text:
+        if ch < "0" or ch > "9":
+            return None
+    for ch in frac_text:
+        if ch < "0" or ch > "9":
+            return None
+    magnitude = int(whole_text) * 10
+    if len(frac_text) >= 1:
+        magnitude = magnitude + int(frac_text[0])
+    if len(frac_text) >= 2 and frac_text[1] >= "5":
+        magnitude = magnitude + 1
+    return sign * magnitude
+
+
+def _is_missing_token(raw) -> bool:
+    """True when a transcribed token says the source shows no numeric
+    magnitude: JSON null, or no event at all."""
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in ("null", "none", "missing", "")
+
+
+def _scan_magnitudes(text: str) -> list:
+    """Every numeric magnitude entry in one feed, as (position, tenths)
+    pairs in feed order.
+
+    USGS GeoJSON and EMSC JSON both carry magnitudes under a "mag"
+    key. The scan reads the complete response — there is no entry
+    cap — so the maximum and count derived from it cannot miss an
+    event however far down the feed it sits. Entries with a null or
+    non-numeric magnitude are not events with a magnitude and are
+    skipped; values outside the plausible magnitude band are stray
+    numbers under a "mag" key in some other context and are skipped
+    too. The scan is a pure function of the page text, so leader and
+    validator derive the identical list from the identical feed.
+    """
+    entries = []
+    for anchor in ('"mag":', '"magnitude":'):
         start = 0
         while True:
             pos = text.find(anchor, start)
             if pos == -1:
                 break
-            positions.append(pos)
             start = pos + len(anchor)
-    positions = sorted(positions)
-    if len(positions) == 0:
-        return text[:MAX_PAGE_CHARS]
-    shown = positions[:EXTRACT_MAX_MAGS]
+            index = start
+            while index < len(text) and text[index] in " \t\r\n":
+                index = index + 1
+            token_start = index
+            if index < len(text) and text[index] == "-":
+                index = index + 1
+            digits = 0
+            while index < len(text) and "0" <= text[index] <= "9":
+                index = index + 1
+                digits = digits + 1
+            if digits == 0:
+                continue
+            if index < len(text) and text[index] == ".":
+                frac_start = index + 1
+                frac_end = frac_start
+                while frac_end < len(text) and "0" <= text[frac_end] <= "9":
+                    frac_end = frac_end + 1
+                if frac_end > frac_start:
+                    index = frac_end
+            tenths = _token_tenths(text[token_start:index])
+            if tenths is None:
+                continue
+            if tenths < MIN_MAGNITUDE_TENTHS or tenths > MAX_MAGNITUDE_TENTHS:
+                continue
+            entries.append((pos, tenths))
+    entries.sort(key=lambda entry: entry[0])
+    return entries
+
+
+def _extract_excerpt(text: str, entries: list) -> str:
+    """Bounded excerpt around the largest magnitude entries.
+
+    The header states how many numeric magnitude entries the feed
+    holds in total. Slices are cut around the largest entries (the
+    maximum is always among them, wherever it sits in the feed) and
+    presented in feed order, so the model can transcribe the maximum
+    token in context. When the feed holds no numeric magnitude, the
+    page head is returned instead, so the model can see the empty
+    list and report no magnitude. The excerpt bounds the prompt
+    only; the maximum and count themselves come from the complete
+    scan, never from what fits in the excerpt.
+    """
+    if len(entries) == 0:
+        return "magnitude entries in this source: 0\n" + text[:MAX_EXCERPT_CHARS]
+    ranked = sorted(entries, key=lambda entry: (-entry[1], entry[0]))
+    shown = sorted(ranked[:EXTRACT_MAX_SLICES], key=lambda entry: entry[0])
     slices = []
-    for pos in shown:
+    for pos, _tenths in shown:
         begin = pos - EXTRACT_SLICE_LEAD_CHARS
         if begin < 0:
             begin = 0
         end = pos + EXTRACT_SLICE_TAIL_CHARS
         slices.append(text[begin:end])
     header = (
-        "magnitude entries in this source: " + str(len(positions))
-        + " (showing " + str(len(shown)) + ")\n"
+        "magnitude entries in this source: " + str(len(entries))
+        + " (showing the " + str(len(shown)) + " largest)\n"
     )
     return header + "\n---\n".join(slices)
 
 
-def _validate_quake_answer(answer, loaded: list) -> list:
-    """Check the model's per-source magnitudes; return them in source order.
+def _validate_quake_answer(answer, bound_sources: list, scans: list) -> list:
+    """Check the model's per-source maximum transcriptions against the
+    contract's own complete scan; return per-source entries in bound
+    source order.
 
     The answer must be a JSON object with a "sources" list holding
-    exactly one entry per loaded source, with the URL copied exactly,
-    the maximum magnitude a non-negative integer in tenths (0..100),
-    and the quake count a non-negative integer. Entries for sources
-    that did not load are dropped — that is either a hallucination or
-    an injected URL, and neither may be stored. Any deviation is an
-    [LLM_ERROR]: a model that cannot report magnitudes in the required
-    shape is not a model whose numbers can settle a payout.
+    exactly one entry per bound source, the URL copied exactly, and
+    max_magnitude_raw the largest magnitude token in that source's
+    excerpt copied character for character ("null" when the source
+    shows no numeric magnitude). The transcription must parse to
+    exactly the maximum the complete scan found — a model that
+    copies a smaller entry, invents a larger one, or reports a
+    magnitude where the scan found none is an [LLM_ERROR], and the
+    round fails closed instead of settling on it. The per-source
+    tenths and counts stored in the result come from the scan, in
+    deterministic code, never from model output.
     """
     if not isinstance(answer, dict):
         _fail(ERR_LLM, "model answer was not a JSON object")
@@ -400,70 +609,73 @@ def _validate_quake_answer(answer, loaded: list) -> list:
         source = entry.get("source")
         if not isinstance(source, str):
             continue
-        if source not in loaded:
+        if source not in bound_sources:
             continue
-        max_mag = entry.get("max_magnitude_tenths")
-        if (
-            not isinstance(max_mag, int)
-            or isinstance(max_mag, bool)
-            or max_mag < 0
-            or max_mag > MAX_MAGNITUDE_TENTHS
-        ):
-            _fail(ERR_LLM, "model maximum magnitude is not an integer from 0 to 100 tenths")
-        count = entry.get("quake_count")
-        if (
-            not isinstance(count, int)
-            or isinstance(count, bool)
-            or count < 0
-        ):
-            _fail(ERR_LLM, "model quake count is not a non-negative integer")
-        by_source[source] = {
-            "source": source,
-            "max_magnitude_tenths": max_mag,
-            "quake_count": count,
-        }
+        by_source[source] = entry.get("max_magnitude_raw")
     entries = []
-    for url in loaded:
+    for index in range(len(bound_sources)):
+        url = bound_sources[index]
         if url not in by_source:
-            _fail(ERR_LLM, "model answer has no magnitude for a loaded source")
-        entries.append(by_source[url])
+            _fail(ERR_LLM, "model answer has no magnitude for a bound source")
+        raw_token = by_source[url]
+        scan = scans[index]
+        scan_max = scan["max_tenths"]
+        if scan["count"] == 0:
+            if not _is_missing_token(raw_token):
+                _fail(ERR_LLM, "model reported a magnitude where the source shows none")
+            raw_text = "null"
+        else:
+            if not isinstance(raw_token, str):
+                _fail(ERR_LLM, "model maximum magnitude is not a string token")
+            raw_text = raw_token.strip()
+            if _token_tenths(raw_text) != scan_max:
+                _fail(ERR_LLM, "model maximum magnitude does not match the catalogue scan")
+        entries.append(
+            {
+                "source": url,
+                "max_magnitude_raw": raw_text,
+                "max_magnitude_tenths": scan_max if scan_max > 0 else 0,
+                "quake_count": scan["count"],
+            }
+        )
     return entries
 
 
-def _verify_quake_result(result: dict, requested_sources: list) -> bool:
+def _verify_quake_result(result: dict, bound_sources: list) -> bool:
     """Verify a complete quake result before anyone trusts it.
 
     The result a consensus round stores must stand on its own: the
-    per-source list is valid (one non-negative magnitude and count per
-    loaded source), the agreed magnitude and count are exactly the
-    minima of the per-source values, the reported source is the one
-    that set the agreed magnitude (first in source order on a tie),
-    and the loaded/failed counts add up to the sources that were
-    requested. A leader whose agreed numbers its own per-source list
-    does not support is not agreed with — the numbers in the stored
-    record must check out, not rest on the leader's word.
+    sources are exactly the two contract-built bound URLs, both
+    loaded and none failed, each transcribed raw token parses to
+    exactly the per-source tenths claimed for it (or is the missing
+    token exactly when that source's count is zero), and the agreed
+    magnitude and count are exactly the minima of the per-source
+    values. A leader whose numbers its own per-source list does not
+    support is not agreed with — the numbers in the stored record
+    must check out, not rest on the leader's word.
     """
     if not isinstance(result, dict):
         return False
-    entries = result.get("per_source")
-    if not isinstance(entries, list):
+    if result.get("sources") != bound_sources:
         return False
-    if len(entries) < MIN_SOURCES:
+    loaded = result.get("sources_loaded")
+    failed = result.get("sources_failed")
+    if loaded != SOURCES_REQUIRED or failed != 0:
+        return False
+    entries = result.get("per_source")
+    if not isinstance(entries, list) or len(entries) != SOURCES_REQUIRED:
         return False
     maxima = []
     counts = []
-    seen = []
-    for entry in entries:
+    for index in range(len(entries)):
+        entry = entries[index]
         if not isinstance(entry, dict):
             return False
-        source = entry.get("source")
+        if entry.get("source") != bound_sources[index]:
+            return False
         max_mag = entry.get("max_magnitude_tenths")
         count = entry.get("quake_count")
-        if not isinstance(source, str):
-            return False
-        if source in seen:
-            return False
-        seen.append(source)
+        raw_token = entry.get("max_magnitude_raw")
         if (
             not isinstance(max_mag, int)
             or isinstance(max_mag, bool)
@@ -471,27 +683,21 @@ def _verify_quake_result(result: dict, requested_sources: list) -> bool:
             or max_mag > MAX_MAGNITUDE_TENTHS
         ):
             return False
-        if (
-            not isinstance(count, int)
-            or isinstance(count, bool)
-            or count < 0
-        ):
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             return False
+        if count == 0:
+            if max_mag != 0 or not _is_missing_token(raw_token):
+                return False
+        else:
+            if not isinstance(raw_token, str):
+                return False
+            parsed = _token_tenths(raw_token.strip())
+            if parsed is None:
+                return False
+            if (parsed if parsed > 0 else 0) != max_mag:
+                return False
         maxima.append(max_mag)
         counts.append(count)
-    loaded = result.get("sources_loaded")
-    failed = result.get("sources_failed")
-    if (
-        not isinstance(loaded, int)
-        or isinstance(loaded, bool)
-        or not isinstance(failed, int)
-        or isinstance(failed, bool)
-    ):
-        return False
-    if len(entries) != loaded:
-        return False
-    if loaded + failed != len(requested_sources):
-        return False
     agreed_mag = result.get("max_magnitude_tenths")
     agreed_count = result.get("quake_count")
     if (
@@ -505,66 +711,54 @@ def _verify_quake_result(result: dict, requested_sources: list) -> bool:
         return False
     if agreed_count != _min_int(counts):
         return False
-    # The source that set the agreed magnitude: the first source, in
-    # the order the entries were given, whose maximum equals the
-    # agreed minimum.
-    expected_source = None
-    for entry in entries:
-        if entry["max_magnitude_tenths"] == agreed_mag:
-            expected_source = entry["source"]
-            break
-    if result.get("max_magnitude_source") != expected_source:
-        return False
     return True
 
 
-def _build_quake_prompt(
-    lat_micro: i256,
-    lon_micro: i256,
-    radius_km: u256,
-    threshold_tenths: u256,
-    window_start: u256,
-    window_end: u256,
-    excerpts: list,
-) -> str:
+def _build_quake_prompt(lat_micro, lon_micro, radius_km, window_start, window_end, excerpts: list) -> str:
     """Build the exact prompt both consensus sides run.
 
     The prompt is a pure function of the policy's own fields and the
     fetched excerpts, so leader and validator judge the same question.
-    It asks for one magnitude per source — the largest magnitude shown
-    in that source's excerpt, in tenths — and one quake count per
-    source. It never asks for a payout decision, because the contract
-    derives the outcome from the agreed magnitude itself.
+    It identifies the two bound sources by name and order — USGS FDSN
+    first, EMSC FDSN second — and asks for transcription only: the
+    largest magnitude token in each excerpt, copied character for
+    character. It never mentions the threshold and never asks for
+    tenths, a count, or a payout decision, because the contract
+    derives all of those itself from the complete feed.
     """
     prompt = (
-        "You are extracting earthquake magnitudes from seismic "
+        "You are transcribing earthquake magnitudes from two seismic "
         "catalogue excerpts for a parametric insurance policy. "
         "Answer with JSON only, using exactly one key:\n"
-        '- "sources": a list of objects with keys "source", '
-        '"max_magnitude_tenths" and "quake_count"\n\n'
+        '- "sources": a list of objects with keys "source" and '
+        '"max_magnitude_raw"\n\n'
+        "The first excerpt is the USGS FDSN catalogue answer for the "
+        "insured place, radius, and window; the second excerpt is the "
+        "EMSC FDSN catalogue answer for the same query. Each excerpt "
+        "shows slices around the largest magnitude entries in that "
+        "catalogue, and its header states how many magnitude entries "
+        "the catalogue holds in total.\n\n"
         "Rules:\n"
-        '- "source" must be one of the URLs listed below, copied exactly.\n'
-        '- "max_magnitude_tenths" is the largest magnitude shown in '
-        "that source's excerpt, multiplied by 10 and rounded to the "
-        "nearest whole number (magnitude 6.4 becomes 64, magnitude "
-        "5.1 becomes 51). Ignore entries where the magnitude is null "
-        "or missing. When a source shows no earthquake with a numeric "
-        "magnitude, report 0.\n"
-        '- "quake_count" is how many earthquakes with a numeric '
-        "magnitude that source shows. Use the count in the excerpt "
-        "header when the excerpt is truncated. When a source shows "
-        "none, report 0.\n"
+        '- "source" must be one of the URLs listed below, copied exactly, '
+        "in the order listed.\n"
+        '- "max_magnitude_raw" is the largest magnitude value shown in '
+        "that source's excerpt, copied exactly as printed, as a JSON "
+        'string: a printed value of 7.4 is reported as "7.4". Ignore '
+        "entries where the magnitude is null or missing.\n"
+        '- When a source shows no earthquake with a numeric magnitude, '
+        'report "null" for that source.\n'
         "- Give exactly one entry for every source excerpt listed below.\n"
+        "- Copy the number token only. Do not convert units, do not "
+        "round, do not calculate, and do not judge whether it was "
+        "strong enough for anything.\n"
         "- Read the magnitudes from the excerpts themselves. Do not "
         "use outside knowledge, do not guess, and do not report an "
         "earthquake from another place or time."
     )
-    prompt += "\n\nInsured location (microdegrees): latitude " + str(int(lat_micro))
-    prompt += ", longitude " + str(int(lon_micro))
+    prompt += "\n\nInsured location: latitude " + _format_micro(lat_micro)
+    prompt += ", longitude " + _format_micro(lon_micro)
     prompt += "\nRadius (km): " + str(int(radius_km))
-    prompt += "\nMagnitude threshold (tenths): " + str(int(threshold_tenths))
-    prompt += "\nWindow start (unix seconds): " + str(int(window_start))
-    prompt += "\nWindow end (unix seconds): " + str(int(window_end))
+    prompt += "\nWindow (UTC): " + _iso_utc(window_start) + " to " + _iso_utc(window_end)
     prompt += "\n\nSources:\n" + json.dumps(excerpts)
     return prompt
 
@@ -574,92 +768,77 @@ def _build_quake_prompt(
 # storage, and is shared by leader and validators, so both sides run
 # the same code).
 # --------------------------------------------------------------------------
-def _judge(
-    lat_micro: i256,
-    lon_micro: i256,
-    radius_km: u256,
-    threshold_tenths: u256,
-    window_start: u256,
-    window_end: u256,
-    sources: list,
-) -> dict:
-    """Fetch the sources, ask the model for one maximum magnitude per
-    source, and return the judgement: the agreed magnitude (the
-    minimum across the loaded sources' maxima), the agreed quake
-    count (the minimum across the loaded sources' counts), and how
-    many sources loaded. Raises a prefixed gl.vm.UserError on failure."""
-    loaded = []
-    failed = u256(0)
-    any_transient = False
+def _fetch_bound_source(url: str, name: str) -> str:
+    """Fetch one bound catalogue, failing closed on any problem.
+
+    Both bound catalogues must load for a round to settle — there is
+    no one-feed payout. A network error, 429 or 5xx is [TRANSIENT]
+    (worth retrying); any other non-2xx or an empty body is
+    [EXTERNAL]. Either way the policy stays ACTIVE and nothing
+    settles. Any 2xx counts as loaded: a feed that returns 202 with
+    a full body is readable evidence.
+    """
+    try:
+        resp = gl.nondet.web.get(url)
+    except Exception:
+        _fail(ERR_TRANSIENT, name + " catalogue could not be loaded; not settling")
+    status = resp.status
+    if status == 429 or status >= 500:
+        _fail(ERR_TRANSIENT, name + " catalogue is temporarily unavailable; not settling")
+    if status < 200 or status >= 300:
+        _fail(ERR_EXTERNAL, name + " catalogue request failed with status " + str(status))
+    raw = resp.body
+    if raw is None:
+        text = ""
+    elif isinstance(raw, bytes):
+        text = raw.decode("utf-8", "ignore")
+    else:
+        text = str(raw)
+    if len(text) == 0:
+        _fail(ERR_EXTERNAL, name + " catalogue returned an empty response")
+    return text
+
+
+def _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end) -> dict:
+    """Fetch the two bound catalogues, scan each complete feed, have
+    the model transcribe each maximum token, and return the
+    judgement: the agreed magnitude (the minimum across the two
+    catalogues' maxima), the agreed quake count (the minimum across
+    their counts), and how many sources loaded. Raises a prefixed
+    gl.vm.UserError on failure, and never returns a one-source
+    reading."""
+    urls = _source_urls(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end)
+    names = ["USGS", "EMSC"]
+    scans = []
     excerpts = []
-    for url in sources:
-        try:
-            resp = gl.nondet.web.get(url)
-        except Exception:
-            failed = failed + u256(1)
-            any_transient = True
-            continue
-        status = resp.status
-        # Any 2xx counts as loaded: a feed that returns 202 with a
-        # full body is readable evidence, and the old exact-200 check
-        # threw it away before the model ever saw it.
-        if 200 <= status < 300:
-            raw = resp.body
-            if raw is None:
-                text = ""
-            elif isinstance(raw, bytes):
-                text = raw.decode("utf-8", "ignore")
-            else:
-                text = str(raw)
-            if len(text) == 0:
-                failed = failed + u256(1)
-                continue
-            loaded.append(url)
-            excerpts.append(
+    for index in range(len(urls)):
+        text = _fetch_bound_source(urls[index], names[index])
+        entries = _scan_magnitudes(text)
+        if len(entries) == 0:
+            scans.append({"max_tenths": 0, "count": 0})
+        else:
+            scans.append(
                 {
-                    "source": url,
-                    "text": _extract_relevant(text),
+                    "max_tenths": max(tenths for _pos, tenths in entries),
+                    "count": len(entries),
                 }
             )
-        elif status == 429 or status >= 500:
-            failed = failed + u256(1)
-            any_transient = True
-        else:
-            failed = failed + u256(1)
-    # A magnitude from a single feed is not an attestation: at least
-    # two independent sources must load, or the round fails instead of
-    # settling a payout on a one-feed number. A round that failed
-    # because a feed was temporarily unavailable is transient and
-    # worth retrying; a round that failed because the feeds are wrong
-    # is external.
-    if len(loaded) < MIN_SOURCES:
-        if any_transient:
-            _fail(ERR_TRANSIENT, "fewer than two sources loaded and a source is temporarily unavailable")
-        _fail(ERR_EXTERNAL, "fewer than two sources loaded")
-    prompt = _build_quake_prompt(
-        lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end, excerpts
-    )
+        excerpts.append({"source": urls[index], "text": _extract_excerpt(text, entries)})
+    prompt = _build_quake_prompt(lat_micro, lon_micro, radius_km, window_start, window_end, excerpts)
     try:
         answer = gl.nondet.exec_prompt(prompt, response_format="json")
     except Exception:
         raise gl.vm.UserError("[LLM_ERROR] quake model call failed")
-    entries = _validate_quake_answer(answer, loaded)
-    maxima = [entry["max_magnitude_tenths"] for entry in entries]
-    counts = [entry["quake_count"] for entry in entries]
-    agreed_mag = _min_int(maxima)
-    agreed_count = _min_int(counts)
-    max_source = None
-    for entry in entries:
-        if entry["max_magnitude_tenths"] == agreed_mag:
-            max_source = entry["source"]
-            break
+    per_source = _validate_quake_answer(answer, urls, scans)
+    maxima = [entry["max_magnitude_tenths"] for entry in per_source]
+    counts = [entry["quake_count"] for entry in per_source]
     return {
-        "sources_loaded": u256(len(loaded)),
-        "sources_failed": failed,
-        "max_magnitude_tenths": agreed_mag,
-        "quake_count": agreed_count,
-        "max_magnitude_source": max_source,
-        "per_source": entries,
+        "sources": urls,
+        "sources_loaded": SOURCES_REQUIRED,
+        "sources_failed": 0,
+        "max_magnitude_tenths": _min_int(maxima),
+        "quake_count": _min_int(counts),
+        "per_source": per_source,
     }
 
 
@@ -680,6 +859,9 @@ def _policy_to_dict(policy: Policy) -> dict:
         "agreed_magnitude_tenths": policy.agreed_magnitude_tenths,
         "quake_count": policy.quake_count,
         "sources": policy.sources.split("\n") if policy.sources != "" else [],
+        "has_observation": policy.has_observation == u256(1),
+        "attempts": policy.attempts,
+        "last_attempt_at": policy.last_attempt_at,
         "created_at": policy.created_at,
         "attested_at": policy.attested_at,
         "attested_by": policy.attested_by.as_hex,
@@ -691,10 +873,12 @@ class EarthquakeAttestation(gl.Contract):
     """Registry of parametric earthquake policies and their consensus
     attestations.
 
-    Policies are created once and settle at most once: after
-    request_attestation the policy is PAID or NO_PAYOUT, and a fresh
-    attestation needs a new policy. The attestation record is stored
-    in the policy itself and stays readable as history.
+    A policy pays at most once. While catalogue data is still
+    settling, a below-threshold attestation only records an
+    observation and the policy stays ACTIVE for a retry; from window
+    end + 7 days a below-threshold reading settles it as NO_PAYOUT.
+    The attestation record is stored in the policy itself and stays
+    readable as history.
     """
 
     policy_counter: u256
@@ -711,55 +895,54 @@ class EarthquakeAttestation(gl.Contract):
 
     # -- consensus ------------------------------------------------------
     # One round with gl.vm.run_nondet_unsafe. The leader and each
-    # validator re-run _judge and must agree exactly on the agreed
-    # magnitude, the quake count, and how many sources loaded. The
-    # agreed magnitude is the minimum across the loaded sources'
-    # maxima, computed by deterministic code on both sides, never
-    # copied from model output, and no byte-equality check is used on
-    # any LLM output anywhere in this contract. The validator also verifies
-    # the leader's complete result before agreeing: a valid per-source
-    # list, agreed numbers that are exactly the minima of that list,
-    # the source that set the agreed magnitude, and loaded/failed
-    # counts consistent with the list and the requested sources. The
-    # same check runs once more in request_attestation before the
-    # result is stored, so the stored record is verified as a whole.
+    # validator re-run _judge against the same two contract-built
+    # bound URLs and must agree exactly on the agreed magnitude, the
+    # quake count, and how many sources loaded. The agreed magnitude
+    # is the minimum across the two catalogues' complete-scan maxima,
+    # computed by deterministic code on both sides, never copied from
+    # model output, and no byte-equality check is used on any LLM
+    # output anywhere in this contract. The validator also verifies
+    # the leader's complete result before agreeing: the bound
+    # sources, both loaded, raw tokens that parse to exactly the
+    # claimed per-source tenths, and agreed numbers that are exactly
+    # the minima of the per-source values. The same check runs once
+    # more in request_attestation before the result is stored, so
+    # the stored record is verified as a whole.
     def _attest_with_consensus(
-        self,
-        lat_micro: i256,
-        lon_micro: i256,
-        radius_km: u256,
-        threshold_tenths: u256,
-        window_start: u256,
-        window_end: u256,
-        sources: list,
+        self, lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end
     ) -> dict:
         def leader_fn() -> dict:
-            return _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end, sources)
+            return _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end)
 
         def validator_fn(leaders_res) -> bool:
             if not isinstance(leaders_res, gl.vm.Return):
                 return _leader_error_is_agreeable(
                     leaders_res,
-                    lambda: _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end, sources),
+                    lambda: _judge(
+                        lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end
+                    ),
                 )
             try:
-                mine = _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end, sources)
+                mine = _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end)
             except Exception:
                 return False
             leader = leaders_res.calldata
             if not isinstance(leader, dict):
                 return False
-            # The stored result must stand on its own: a valid
-            # per-source list, agreed numbers that are exactly the
-            # minima of that list, and loaded/failed counts
-            # consistent with the list and the requested sources.
-            if not _verify_quake_result(leader, sources):
+            # The stored result must stand on its own: the bound
+            # sources, both loaded, raw tokens that parse to exactly
+            # the claimed per-source tenths, and agreed numbers that
+            # are exactly the minima of the per-source values.
+            bound = _source_urls(
+                lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end
+            )
+            if not _verify_quake_result(leader, bound):
                 return False
             # Agreement is exact on the three fields that decide the
             # outcome: the agreed magnitude, the quake count, and how
-            # many sources loaded. The source that set the agreed
-            # magnitude is derived from the per-source list, so it
-            # follows from the same check.
+            # many sources loaded. The raw tokens themselves may
+            # differ in formatting ("7.40" vs "7.4") as long as they
+            # parse to the same tenths.
             if mine["max_magnitude_tenths"] != leader.get("max_magnitude_tenths"):
                 return False
             if mine["quake_count"] != leader.get("quake_count"):
@@ -790,7 +973,10 @@ class EarthquakeAttestation(gl.Contract):
         integer microdegrees (23819000 = 23.819 deg, -33680000 =
         -33.68 deg). The payout is in whole GEN and the attached value
         must equal it exactly, so the contract never holds unaccounted
-        dust. Returns the new policy id."""
+        dust. The evidence sources are bound here by construction:
+        attestation reads the USGS and EMSC catalogue queries the
+        contract builds from these stored fields, and no caller can
+        substitute another feed later. Returns the new policy id."""
         # Coerce numeric arguments up front, before any arithmetic,
         # comparison, or storage (see _as_u256 / _as_i256): Studio's
         # write form can deliver them as strings.
@@ -843,6 +1029,9 @@ class EarthquakeAttestation(gl.Contract):
             agreed_magnitude_tenths=u256(0),
             quake_count=u256(0),
             sources="",
+            has_observation=u256(0),
+            attempts=u256(0),
+            last_attempt_at=u256(0),
             created_at=_now_seconds(),
             attested_at=u256(0),
             attested_by=Address(bytes(20)),
@@ -851,33 +1040,37 @@ class EarthquakeAttestation(gl.Contract):
         return {"policy_id": policy_id, "status": POLICY_ACTIVE, "payout_amount": payout_amount, "found": True}
 
     @gl.public.write
-    def request_attestation(self, policy_id: u256, sources: str) -> dict:
-        """Run validator consensus on one policy and settle it.
+    def request_attestation(self, policy_id: u256) -> dict:
+        """Run validator consensus on one policy and settle or record it.
 
         Anyone may call this: the caller decides nothing, consensus
-        does. The policy must be ACTIVE and its window must have
-        ended. Sources is a comma-separated string of 2-3 public
-        catalogue URLs (USGS FDSN and/or EMSC FDSN query URLs); fewer
-        than 2 or more than 3 reverts. The leader fetches the sources
-        and extracts one maximum magnitude per source; the validator
-        re-runs the same judgement and the round only finalizes when
-        both sides agree exactly on the agreed magnitude, the quake
-        count, and how many sources loaded. If consensus fails, the
-        transaction does not finalize and the policy stays ACTIVE, so
-        the attestation can be retried.
+        does, and the caller supplies no URL — both catalogue query
+        URLs are built by the contract from the policy's stored
+        coordinates, radius, threshold, and window (USGS FDSN first,
+        EMSC FDSN second). The policy must be ACTIVE and its window
+        must have ended. The leader and each validator fetch both
+        bound catalogues, scan every magnitude entry in each complete
+        feed, and transcribe the maximum token; the round only
+        finalizes when both sides agree exactly on the agreed
+        magnitude (the minimum across the two catalogues' maxima),
+        the quake count, and how many sources loaded. If either
+        catalogue cannot be loaded, the round fails closed and the
+        policy stays ACTIVE, so the attestation can be retried.
 
-        After consensus, settlement is deterministic: an agreed
-        magnitude at or above the threshold pays the locked payout to
-        the beneficiary; otherwise the policy becomes NO_PAYOUT and
-        the locked payout stays in the contract until it is expired.
-        Either way the attestation record is stored in the policy.
+        Settlement is deterministic: an agreed magnitude at or above
+        the threshold pays the locked payout to the beneficiary at
+        once. A below-threshold reading records an observation and
+        leaves the policy ACTIVE while catalogue data settles (before
+        window end + 7 days), so it can be retried after a revision;
+        from window end + 7 days it settles the policy as NO_PAYOUT
+        with the funds still locked.
         """
         policy_id = _as_u256(policy_id, "policy id")
-        parsed_sources = _parse_sources(sources)
         policy = self._require_policy(policy_id)
         if policy.status != POLICY_ACTIVE:
             raise gl.vm.UserError("[EXPECTED] policy is not active")
-        if _now_seconds() < policy.window_end:
+        now = _now_seconds()
+        if now < policy.window_end:
             raise gl.vm.UserError("[EXPECTED] policy window has not ended yet")
         # Storage cannot be read inside a nondet block: copy first,
         # then hand the consensus round plain in-memory values.
@@ -889,29 +1082,40 @@ class EarthquakeAttestation(gl.Contract):
         window_start = policy_mem.window_start
         window_end = policy_mem.window_end
         result = self._attest_with_consensus(
-            lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end, parsed_sources
+            lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end
         )
         # The record that gets stored must verify as a whole, even
-        # though consensus already checked it: a valid per-source
-        # list, agreed numbers that are exactly the minima of that
-        # list, and counts consistent with the requested sources.
-        if not _verify_quake_result(result, parsed_sources):
+        # though consensus already checked it: the bound sources,
+        # both loaded, raw tokens that parse to exactly the claimed
+        # per-source tenths, and agreed numbers that are exactly the
+        # minima of the per-source values.
+        bound = _source_urls(
+            lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end
+        )
+        if not _verify_quake_result(result, bound):
             _fail(ERR_EXPECTED, "consensus result failed attestation verification")
         agreed_mag = u256(int(result["max_magnitude_tenths"]))
         agreed_count = u256(int(result["quake_count"]))
-        verified_at = _now_seconds()
+        policy.agreed_magnitude_tenths = agreed_mag
+        policy.quake_count = agreed_count
+        policy.sources = "\n".join(bound)
+        policy.has_observation = u256(1)
+        policy.attempts = policy.attempts + u256(1)
+        policy.last_attempt_at = now
+        policy.attested_by = gl.message.sender_address
         if agreed_mag >= threshold_tenths:
             outcome = OUTCOME_PAID
             policy.status = POLICY_PAID
             policy.pool_balance = u256(0)
-        else:
+            policy.attested_at = now
+        elif now >= window_end + FINALIZE_WAIT_SECONDS:
             outcome = OUTCOME_NO_PAYOUT
             policy.status = POLICY_NO_PAYOUT
-        policy.agreed_magnitude_tenths = agreed_mag
-        policy.quake_count = agreed_count
-        policy.sources = "\n".join(parsed_sources)
-        policy.attested_at = verified_at
-        policy.attested_by = gl.message.sender_address
+            policy.attested_at = now
+        else:
+            # Catalogue data is still settling: record the
+            # observation and stay ACTIVE for a later retry.
+            outcome = OUTCOME_OBSERVED
         self.policies[policy_id] = policy
         if outcome == OUTCOME_PAID:
             gl.get_contract_at(policy_mem.beneficiary).emit_transfer(value=policy_mem.payout_amount)
@@ -923,16 +1127,20 @@ class EarthquakeAttestation(gl.Contract):
             "quake_count": agreed_count,
             "sources_loaded": u256(int(result["sources_loaded"])),
             "sources_failed": u256(int(result["sources_failed"])),
+            "attempts": policy.attempts,
         }
 
     @gl.public.write
     def cancel_policy(self, policy_id: u256) -> dict:
-        """Cancel an active policy and refund the locked payout.
+        """Cancel an active policy before coverage starts and refund
+        the locked payout.
 
-        Only the insurer may call this, and only while the policy is
-        ACTIVE — that is, before any attestation has settled it. The
-        locked payout goes back to the insurer in one transfer. A
-        settled or already cancelled policy cannot be cancelled again.
+        Only the insurer may call this, only while the policy is
+        ACTIVE, and only before the window starts. Once coverage is
+        under way the insurer cannot pull the cover back — a covered
+        loss may already have happened, and cancelling before
+        attestation would strand it. The locked payout goes back to
+        the insurer in one transfer.
         """
         policy_id = _as_u256(policy_id, "policy id")
         policy = self._require_policy(policy_id)
@@ -940,6 +1148,10 @@ class EarthquakeAttestation(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] only the insurer can cancel a policy")
         if policy.status != POLICY_ACTIVE:
             raise gl.vm.UserError("[EXPECTED] policy is not active")
+        if _now_seconds() >= policy.window_start:
+            raise gl.vm.UserError(
+                "[EXPECTED] policy cannot be cancelled once coverage has started"
+            )
         refund = policy.pool_balance
         policy.pool_balance = u256(0)
         policy.status = POLICY_CANCELLED
@@ -953,10 +1165,10 @@ class EarthquakeAttestation(gl.Contract):
         """Expire an unattested or NO_PAYOUT policy and refund the
         locked payout.
 
-        Anyone may call this, once more than 7 days have passed since
-        the window ended, while the policy is ACTIVE or NO_PAYOUT. The
-        locked payout goes back to the insurer in one transfer. A PAID
-        policy cannot expire: its payout is already gone.
+        Anyone may call this, once more than 30 days have passed since
+        the window ended, while the policy is ACTIVE or NO_PAYOUT.
+        The locked payout goes back to the insurer in one transfer.
+        A PAID policy cannot expire: its payout is already gone.
         """
         policy_id = _as_u256(policy_id, "policy id")
         policy = self._require_policy(policy_id)

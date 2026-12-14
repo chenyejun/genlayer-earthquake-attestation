@@ -1,5 +1,21 @@
 # Deploy notes — Earthquake Attestation
 
+> **Version note (settlement-safety revision).** This version binds
+> the catalogue sources to the policy: `request_attestation` takes
+> no URL from the caller, and the contract builds the USGS and EMSC
+> query URLs itself from the stored coordinates, radius, threshold,
+> and window, so no caller can settle against an arbitrary or
+> misleading feed. Both bound catalogues must load or the round
+> fails closed. Extraction scans the complete feed, so the maximum
+> magnitude is never missed because it sits late in a long
+> catalogue. The insurer can no longer cancel once coverage has
+> started. A below-threshold reading inside 7 days after the window
+> ends is only an observation and stays retryable; expiry opens 30
+> days after the window ends. Deploy this version fresh and run the
+> checklist below; the direct tests cover the cases a live catalogue
+> cannot stage (a qualifying event beyond the 40th catalogue entry,
+> one bound source failing).
+
 ## Constructor
 
 The constructor takes **no arguments**. Deploy with the constructor
@@ -27,19 +43,18 @@ exactly.
 - Window end: `1712113200` (2024-04-03 03:00:00 UTC)
 - Beneficiary: the insured wallet
 
-Sources (the URL encodes the location, radius, and time filter, so
-each feed only returns events in the insured window):
+The contract builds the two bound catalogue URLs itself from these
+fields; for this policy they are:
 
 - USGS:
-  `https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00&minmagnitude=6.0&latitude=23.819&longitude=121.562&maxradiuskm=100`
+  `https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00&minmagnitude=4.0&latitude=23.819&longitude=121.562&maxradiuskm=100`
 - EMSC:
-  `https://www.seismicportal.eu/fdsnws/event/1/query?format=json&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00&minmagnitude=6.0&latitude=23.819&longitude=121.562&maxradius=0.9`
+  `https://www.seismicportal.eu/fdsnws/event/1/query?format=json&starttime=2024-04-02T23:00:00&endtime=2024-04-03T03:00:00&minmagnitude=4.0&latitude=23.819&longitude=121.562&maxradius=0.900`
 
-Pass both URLs as one comma-separated string to
-`request_attestation`. Note the radius parameter differs between the
-two catalogues: USGS takes `maxradiuskm=100`, EMSC takes
-`maxradius=0.9` (degrees, about 100 km) — `maxradiuskm` on EMSC
-returns HTTP 400. Expected agreed magnitude is 74 (M7.4 on both
+The magnitude filter is the threshold minus 2.0, bound to the
+policy. The radius parameter differs between the catalogues: USGS
+takes `maxradiuskm=100`, EMSC takes `maxradius=0.900` (degrees,
+about 100 km). Expected agreed magnitude is 74 (M7.4 on both
 catalogues, so the minimum across sources is 74), which is at or
 above the 60 threshold, so the policy pays out. If either catalogue
 has since revised its magnitude, the agreed value is the minimum of
@@ -63,7 +78,8 @@ Call with the example values above and 5 GEN attached.
   `5000000000000000000`, `pool_balance` is `5000000000000000000`,
   `window_start` is `1712098800`, `window_end` is `1712113200`,
   `status` is `ACTIVE`, `agreed_magnitude_tenths` is `0`,
-  `quake_count` is `0`, `sources` is `[]`.
+  `quake_count` is `0`, `sources` is `[]`, `has_observation` is
+  `false`, `attempts` is `0`.
 - Verify with `list_policies()`: one policy, id `1`.
 - Verify with `stats()`: `policies` is `1`, `active` is `1`,
   `paid` is `0`, `no_payout` is `0`, `total_paid` is `0`.
@@ -85,39 +101,49 @@ Call with the example values above and 5 GEN attached.
 - Zero beneficiary: reverts with
   `[EXPECTED] beneficiary must not be the zero address`.
 
-### 3. `request_attestation` — rejection cases (before the paid path)
+### 3. Cancellation timing and attestation preconditions
 
-Create a second policy first, with the same values as step 1 except
-a window in the future (`window_start` 1796515200, `window_end`
-1796688000 — 2026-12-06 to 2026-12-08), so the window has not ended
-yet. Payout stays 5 GEN.
+Policy 1's coverage window started in 2024, so the insurer cannot
+pull the cover back:
 
-- One source only: reverts with
-  `[EXPECTED] at least 2 source URLs are required`.
-- Four sources: reverts with
-  `[EXPECTED] at most 3 source URLs, got 4`.
-- Two sources before the window ends: reverts with
-  `[EXPECTED] policy window has not ended yet`.
-- Unknown policy id `999`: reverts with
+- Call `cancel_policy(1)` from the insurer wallet: reverts with
+  `[EXPECTED] policy cannot be cancelled once coverage has started`.
+  `get_policy(1)` still shows `ACTIVE` with `pool_balance`
+  `5000000000000000000` — a covered loss cannot be cancelled away
+  before attestation.
+
+Create a second policy with the same Taiwan values, payout 2 GEN,
+and a window that has not started yet (`window_start` 1797724800,
+`window_end` 1797811200 — 2026-12-20 to 2026-12-21; move both
+forward if you deploy after those dates).
+
+- Call `request_attestation(2)`: reverts with
+  `[EXPECTED] policy window has not ended yet`. Note the call takes
+  no source argument — there is no way to hand the contract a
+  different feed.
+- Call `request_attestation(999)`: reverts with
   `[EXPECTED] policy does not exist`.
-- Cancel policy 2 afterwards from the insurer wallet
-  (`cancel_policy(2)`) to keep the checklist tidy: expect `status`
-  `CANCELLED`, `refunded` `5000000000000000000`.
+- Cancel policy 2 from the insurer wallet (`cancel_policy(2)`):
+  coverage has not started, so this succeeds. Expect `status`
+  `CANCELLED`, `refunded` `2000000000000000000`.
 
 ### 4. `request_attestation` — Taiwan M7.4 pays 5 GEN
 
-Call `request_attestation(1, "<USGS URL>,<EMSC URL>")` from any
-wallet, with the two example URLs above. This is the consensus call,
-so it takes longer than the other writes.
+Call `request_attestation(1)` from any wallet. This is the consensus
+call, so it takes longer than the other writes.
 
 - Expected: returns `status` `PAID`, `outcome` `PAID`,
   `agreed_magnitude_tenths` `74`, `sources_loaded` `2`,
-  `sources_failed` `0`. The agreed magnitude is the minimum across
-  the two catalogues' maxima.
+  `sources_failed` `0`, `attempts` `1`. The agreed magnitude is the
+  minimum across the two bound catalogues' maxima, taken over each
+  complete feed.
 - Verify with `get_policy(1)`: `status` is `PAID`,
   `agreed_magnitude_tenths` is `74`, `quake_count` is at least `1`,
-  `sources` lists the two URLs, `attested_at` is recent,
-  `pool_balance` is `0`.
+  `attested_at` is recent, `pool_balance` is `0`, and `sources` is
+  exactly the two bound URLs listed in the example above — USGS
+  first, EMSC second, carrying the policy's own coordinates, radius,
+  window, and magnitude filter. No caller-supplied or altered source
+  can appear there, because the attestation call accepts no URL.
 - Verify with `stats()`: `paid` is `1`, `total_paid` is
   `5000000000000000000`.
 - Verify the **beneficiary wallet balance** increased by 5 GEN.
@@ -126,10 +152,10 @@ so it takes longer than the other writes.
 - If the attestation comes back `UNDETERMINED` or keeps failing
   consensus: retry once — consensus rounds occasionally fail on the
   network, and a single retry is the expected path, not a code
-  problem. If it keeps failing, check the sources first: both URLs
-  must be reachable by plain GET and return their events as JSON.
-- Negative check, a second `request_attestation(1, ...)` reverts
-  with `[EXPECTED] policy is not active`.
+  problem. The policy stays ACTIVE between retries, so nothing is
+  lost.
+- Negative check, a second `request_attestation(1)` reverts with
+  `[EXPECTED] policy is not active`.
 - Negative check, `cancel_policy(1)` now reverts with
   `[EXPECTED] policy is not active`.
 - Negative check, `expire_policy(1)` now reverts with
@@ -138,23 +164,24 @@ so it takes longer than the other writes.
 ### 5. `request_attestation` — no-payout path (threshold M8.0)
 
 Create a third policy with the same Taiwan values but threshold `80`
-(M8.0) and 3 GEN attached, then call `request_attestation(3, ...)`
-with the same two URLs.
+(M8.0) and 3 GEN attached, then call `request_attestation(3)`. The
+window ended long ago, so a below-threshold reading finalizes.
 
 - Expected: returns `status` `NO_PAYOUT`, `outcome` `NO_PAYOUT`,
   `agreed_magnitude_tenths` `74`.
 - Verify with `get_policy(3)`: `status` is `NO_PAYOUT`,
   `agreed_magnitude_tenths` is `74`, `pool_balance` is still
-  `3000000000000000000` — the funds stay locked.
+  `3000000000000000000` — the funds stay locked. Its `sources` carry
+  `minmagnitude=6.0`, the filter bound to the M8.0 threshold.
 - Verify with `stats()`: `no_payout` is `1`, `paid` is still `1`,
   `total_paid` is still `5000000000000000000`.
-- Negative check, a second `request_attestation(3, ...)` reverts
-  with `[EXPECTED] policy is not active`.
+- Negative check, a second `request_attestation(3)` reverts with
+  `[EXPECTED] policy is not active`.
 
-### 6. `expire_policy` — NO_PAYOUT policy refunds after 7 days
+### 6. `expire_policy` — NO_PAYOUT policy refunds after 30 days
 
-Policy 3's window ended 2024-04-03, so more than 7 days have passed.
-Call `expire_policy(3)` from any wallet.
+Policy 3's window ended 2024-04-03, so more than 30 days have
+passed. Call `expire_policy(3)` from any wallet.
 
 - Expected: returns `status` `EXPIRED`, `refunded`
   `3000000000000000000`.
@@ -165,25 +192,31 @@ Call `expire_policy(3)` from any wallet.
 - Negative check, `expire_policy(3)` again reverts with
   `[EXPECTED] policy cannot expire in its current status`.
 
-### 7. `expire_policy` — too early reverts
+### 7. Early reading is an observation; expiry and cancel stay shut
 
-Create a fourth policy with a recent window (`window_start`
-1796083200, `window_end` 1796428800 — 2026-12-01 to 2026-12-05),
-which ended less than 7 days ago.
+Create a fourth policy over a quiet location with a window that
+ended one day before you deploy: latitude `51507000`, longitude
+`-128000` (London), radius `100`, threshold `60`, payout 2 GEN,
+`window_start` = deploy day minus 2 days at 00:00 UTC,
+`window_end` = deploy day minus 1 day at 00:00 UTC. (Deploying on
+2026-12-15: `window_start` 1797120000, `window_end` 1797206400.)
 
+- Call `request_attestation(4)`. Expected: `outcome` `OBSERVED`,
+  `status` `ACTIVE`, `attempts` `1`, agreed magnitude below `60`
+  (likely `0`). The reading is recorded but does not settle: the
+  policy stays ACTIVE and can be re-attested if the catalogues
+  revise. Verify with `get_policy(4)`: `has_observation` is `true`,
+  `attested_at` is `0`, `pool_balance` is `2000000000000000000`.
 - Call `expire_policy(4)`: reverts with
-  `[EXPECTED] policy cannot expire yet`.
-- Cancel it instead from the insurer wallet (`cancel_policy(4)`):
-  expect `status` `CANCELLED`, `refunded`
-  `5000000000000000000`.
-- Negative check, `expire_policy(4)` now reverts with
-  `[EXPECTED] policy cannot expire in its current status`.
-- Negative check, `cancel_policy(4)` again reverts with
-  `[EXPECTED] policy is not active`.
+  `[EXPECTED] policy cannot expire yet` — expiry opens 30 days
+  after the window ends.
+- Call `cancel_policy(4)` from the insurer wallet: reverts with
+  `[EXPECTED] policy cannot be cancelled once coverage has started`.
 
 ### 8. `cancel_policy` — only the insurer
 
-Create a fifth policy, then call `cancel_policy(5)` from any other
+Create a fifth policy with a window that has not started yet (same
+values as policy 2), then call `cancel_policy(5)` from any other
 wallet.
 
 - Expected: reverts with
@@ -195,10 +228,23 @@ wallet.
 
 - `list_policies()`: five policies, ids `[1, 2, 3, 4, 5]`, in
   creation order, with statuses `PAID`, `CANCELLED`, `EXPIRED`,
-  `CANCELLED`, `CANCELLED`.
-- `stats()`: `policies` is `5`, `active` is `0`, `paid` is `1`,
-  `no_payout` is `0`, `cancelled` is `3`, `expired` is `1`,
+  `ACTIVE`, `CANCELLED`.
+- `stats()`: `policies` is `5`, `active` is `1`, `paid` is `1`,
+  `no_payout` is `0`, `cancelled` is `2`, `expired` is `1`,
   `total_paid` is `5000000000000000000`.
+
+## Covered by direct tests instead
+
+A live catalogue cannot be staged to order, so two demonstrations
+live in `tests/direct/test_earthquake_attestation.py`:
+
+- A qualifying M7.4 sitting at entry 41 of a 45-event catalogue is
+  found and pays (`test_qualifying_event_beyond_entry_40_is_not_missed`).
+- Either bound catalogue failing (503, 404, or an empty body) fails
+  the round closed with the policy still ACTIVE
+  (`test_one_bound_source_failing_fails_closed`), and a
+  caller-controlled feed showing a huge quake cannot force a
+  settlement (`test_altered_source_cannot_force_settlement`).
 
 ## After deploy
 
@@ -207,8 +253,5 @@ wallet.
   attestation calls (consensus rounds cost more gas than plain
   writes).
 - If an attestation comes back `UNDETERMINED` or keeps failing
-  consensus on Studio, check the sources first: both URLs must be
-  reachable by plain GET and return their events as JSON. A feed that
-  renders only in JavaScript, or evidence split across many linked
-  pages, is the usual cause. Retry once before concluding anything
-  about the contract.
+  consensus on Studio, retry once before concluding anything about
+  the contract; the policy stays ACTIVE between attempts.

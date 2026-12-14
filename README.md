@@ -5,50 +5,84 @@ Parametric earthquake insurance, attested on chain by validator consensus.
 An insurer creates a policy for one place (latitude/longitude in
 integer microdegrees), a radius in kilometres, a magnitude threshold
 in tenths (60 = M6.0), a payout in whole GEN, and a time window. The
-payout is locked in the contract at creation. After the window ends,
-anyone can request an attestation: the contract fetches two or three
-public seismic catalogue feeds (USGS FDSN and/or EMSC FDSN), consensus
-agrees on the largest magnitude that happened inside the window, and
-the contract settles deterministically — at or above the threshold the
-beneficiary (the insured) is paid, below it the policy is NO_PAYOUT
-and the funds stay locked until they can be expired.
+payout is locked in the contract at creation and the beneficiary is
+fixed there. After the window ends, anyone can request an
+attestation. The catalogue sources are bound to the policy: the
+contract itself builds the USGS FDSN and EMSC FDSN query URLs from
+the stored coordinates, radius, threshold, and window — the caller
+supplies no URL — and consensus agrees on the largest magnitude
+inside the insured circle during the window. Settlement is
+deterministic: at or above the threshold the beneficiary is paid,
+below it the policy settles as NO_PAYOUT and the funds stay locked
+until they can be expired back to the insurer.
 
 ## Why consensus
 
 Whether a qualifying quake happened is a fact published on public
 catalogues, but any single catalogue can revise a magnitude after the
-fact, can list a different event under a similar place name, or can be
-read wrong by one model call. The insurer wants the lowest defensible
-magnitude, the insured the highest, so neither side's word can settle
-it. The leader and each validator independently fetch the same two or
-three catalogue feeds and extract one maximum magnitude per feed, and
-the round only finalizes when both sides agree exactly on the agreed
-magnitude, the quake count, and how many sources loaded.
+fact, can list a different event under a similar place name, or can
+be read wrong by one model call. The insurer wants the lowest
+defensible magnitude, the insured the highest, so neither side's word
+can settle it. The leader and each validator independently fetch the
+same two bound catalogue feeds, and the round only finalizes when
+both sides agree exactly on the agreed magnitude, the quake count,
+and how many sources loaded.
 
-The agreed magnitude is the **minimum across the loaded sources'
+The agreed magnitude is the **minimum across the two catalogues'
 maxima**, computed by deterministic code, never copied from model
 output. The minimum is the conservative reading: a payout requires
-every loaded catalogue to agree the threshold was reached, so a single
-feed overstating a magnitude cannot trigger a payout on its own. The
-agreed quake count is likewise the minimum across the loaded sources'
-counts. The model only extracts per-source maxima and counts from
-bounded excerpts; the settlement math is deterministic code.
+both catalogues to agree the threshold was reached, so a single feed
+overstating a magnitude cannot trigger a payout on its own. The
+agreed quake count is likewise the minimum across the two counts.
+
+Extraction scans the **complete feed** in deterministic code: every
+numeric magnitude entry is counted and the maximum is taken over all
+of them, so a qualifying event late in a long catalogue is never
+missed. The model only transcribes each source's strongest magnitude
+exactly as printed in the excerpt it is shown (the excerpt always
+includes the strongest entries, wherever they sit in the feed), and
+the transcription is checked against the complete scan before
+anything settles. The settlement math is deterministic code.
+
+## Settlement safety
+
+- **Bound sources.** The accepted catalogues and their location,
+  time, and magnitude filters are fixed by the policy itself. The
+  attestation call takes no source argument, so a caller cannot
+  settle against an arbitrary or misleading feed, and both bound
+  catalogues must load — if either fails, the round fails closed
+  and the policy stays ACTIVE with the funds locked.
+- **Complete evidence.** The maximum is computed over the whole
+  feed; there is no excerpt boundary for a qualifying event to hide
+  behind.
+- **No unilateral cancellation.** Once coverage starts, the insurer
+  cannot cancel, so a covered loss cannot be dodged before
+  attestation. Cancellation is only possible before the window
+  begins.
+- **Early readings stay retryable.** A below-threshold reading taken
+  soon after the window ends is only an observation: the policy
+  stays ACTIVE and can be re-attested, so a catalogue revision that
+  lifts the strongest quake over the threshold still pays. Seven
+  days after the window ends, a below-threshold reading finalizes
+  as NO_PAYOUT.
 
 ## State machine
 
 Per policy:
 
 ```
-ACTIVE -> PAID / NO_PAYOUT
-ACTIVE -> CANCELLED (insurer only, before any attestation)
-ACTIVE / NO_PAYOUT -> EXPIRED (anyone, after window end + 7 days)
+ACTIVE -> PAID (agreed magnitude at or above threshold)
+ACTIVE -> NO_PAYOUT (below threshold, 7+ days after window end)
+ACTIVE -> CANCELLED (insurer only, before coverage starts)
+ACTIVE / NO_PAYOUT -> EXPIRED (anyone, 30+ days after window end)
 ```
 
-A policy settles at most once: after `request_attestation` it is PAID
-or NO_PAYOUT, and a fresh attestation needs a new policy. The
-attestation record is stored in the policy itself — agreed magnitude,
-quake count, sources checked, verification time — so a reader can
-audit exactly what the payout was based on.
+A below-threshold attestation inside the first 7 days after the
+window ends leaves the policy ACTIVE and records an observation
+(outcome `OBSERVED`). The attestation record is stored in the policy
+itself — agreed magnitude, quake count, the bound sources read,
+attempt count, verification time — so a reader can audit exactly
+what the payout was based on.
 
 ## Money rules
 
@@ -74,13 +108,14 @@ Writes (4):
   23.819 deg, -33680000 = -33.68 deg). Radius 1..1000 km, threshold
   30..95 tenths (M3.0..M9.5), payout in whole GEN, window end after
   window start. The attached value must equal the payout exactly.
-- `request_attestation(policy_id, sources)` — run consensus and
-  settle. Sources is a comma-separated string of 2–3 public catalogue
-  URLs. Only after the window has ended, only while ACTIVE.
-- `cancel_policy(policy_id)` — insurer only, while ACTIVE. Refunds
-  the locked payout to the insurer.
-- `expire_policy(policy_id)` — anyone, after window end + 7 days,
-  while ACTIVE or NO_PAYOUT. Refunds the locked payout to the insurer.
+- `request_attestation(policy_id)` — run consensus over the bound
+  catalogues and settle or record an observation. Only after the
+  window has ended, only while ACTIVE.
+- `cancel_policy(policy_id)` — insurer only, while ACTIVE and before
+  coverage starts. Refunds the locked payout to the insurer.
+- `expire_policy(policy_id)` — anyone, 30+ days after window end,
+  while ACTIVE or NO_PAYOUT. Refunds the locked payout to the
+  insurer.
 
 Views (3):
 
@@ -91,26 +126,27 @@ Views (3):
 
 ## Sources
 
-Sources are USGS FDSN and/or EMSC FDSN query URLs. The URL itself
-encodes the location, radius, and time filter, so the feed only
-returns events in the insured window:
+The two bound sources, in fixed order, are built by the contract
+from the policy fields:
 
 ```
-https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=...&endtime=...&minmagnitude=...&latitude=..&longitude=..&maxradiuskm=..
-https://www.seismicportal.eu/fdsnws/event/1/query?format=json&starttime=...&endtime=...&minmagnitude=...&latitude=..&longitude=..&maxradius=0.9
+https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=<window start>&endtime=<window end>&minmagnitude=<threshold - 2.0>&latitude=<lat>&longitude=<lon>&maxradiuskm=<radius_km>
+https://www.seismicportal.eu/fdsnws/event/1/query?format=json&starttime=<window start>&endtime=<window end>&minmagnitude=<threshold - 2.0>&latitude=<lat>&longitude=<lon>&maxradius=<radius in degrees>
 ```
 
-Any 2xx status counts as loaded; 429/5xx is transient; any other
-non-2xx status or an empty body counts as failed. At least two sources
-must load or the round fails instead of settling a payout on a
-one-feed number.
+The magnitude filter is bound to the threshold, two whole magnitudes
+below it, so near-threshold readings are still recorded while the
+response stays bounded; it can never hide a qualifying event. The
+EMSC radius is in degrees (about 111 km per degree, rounded up so
+the EMSC circle covers at least the policy radius); USGS takes
+kilometres.
 
-Catalogue feeds are heavy JSON documents, so the judge does not read
-the page head — it cuts bounded slices around each `"mag"` key
-(USGS GeoJSON features carry `properties.mag` and
-`geometry.coordinates`; EMSC JSON carries `mag` the same way) and the
-model reads those slices. The worked example, including the exact
-USGS and EMSC URLs, is in `DEPLOY_NOTES.md`.
+Both bound catalogues must load. A fetch failure, HTTP 429, or a 5xx
+status fails the round as transient; any other non-2xx status or an
+empty body fails it as an external error. Either way nothing settles
+and the policy stays ACTIVE for a later retry. The worked example,
+including the exact bound URLs the contract builds for it, is in
+`DEPLOY_NOTES.md`.
 
 ## Tests
 
@@ -130,4 +166,5 @@ Lint:
 The `examples/` directory holds small realistic catalogue fixtures
 used by the direct tests (a M6.4 feed, a M5.1 feed, and an empty
 feed, in USGS and EMSC shapes). They are test fixtures, not live
-sources — on StudioNet the real USGS and EMSC query URLs are used.
+sources — on StudioNet the contract reads the real USGS and EMSC
+catalogues through the bound URLs.
