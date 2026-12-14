@@ -8,13 +8,16 @@ in tenths (60 = M6.0), a payout in whole GEN, and a time window. The
 payout is locked in the contract at creation and the beneficiary is
 fixed there. After the window ends, anyone can request an
 attestation. The catalogue sources are bound to the policy: the
-contract itself builds the USGS FDSN and EMSC FDSN query URLs from
-the stored coordinates, radius, threshold, and window — the caller
-supplies no URL — and consensus agrees on the largest magnitude
-inside the insured circle during the window. Settlement is
-deterministic: at or above the threshold the beneficiary is paid,
-below it the policy settles as NO_PAYOUT and the funds stay locked
-until they can be expired back to the insurer.
+contract itself builds the primary USGS FDSN and EMSC FDSN query
+URLs from the stored coordinates, radius, threshold, and window —
+the caller supplies no URL — and consensus agrees on the largest
+magnitude inside the insured circle during the window. Settlement
+is deterministic: at or above the threshold the beneficiary is
+paid, below it the policy settles as NO_PAYOUT and the funds stay
+locked until they can be expired back to the insurer. Coverage
+windows are validated against the current time at creation, and
+settlement closes 30 days after a window ends, so neither a stale
+window nor stale evidence can settle a policy.
 
 ## Why consensus
 
@@ -46,12 +49,34 @@ anything settles. The settlement math is deterministic code.
 
 ## Settlement safety
 
-- **Bound sources.** The accepted catalogues and their location,
-  time, and magnitude filters are fixed by the policy itself. The
-  attestation call takes no source argument, so a caller cannot
-  settle against an arbitrary or misleading feed, and both bound
-  catalogues must load — if either fails, the round fails closed
-  and the policy stays ACTIVE with the funds locked.
+- **Bound sources, primary first.** The accepted catalogues and
+  their location, time, and magnitude filters are fixed by the
+  policy itself. The attestation call takes no source argument, so
+  a caller cannot settle against an arbitrary or misleading feed.
+  USGS FDSN is the configured primary source and must load before a
+  round can settle; the EMSC catalogue must load too. If either
+  fails, the round fails closed and the policy stays ACTIVE with
+  the funds locked.
+- **Current windows only.** A coverage window is validated against
+  the current time at creation: at most 366 days long, starting at
+  most 31 days ahead, and started at most 31 days ago. A stale
+  period whose outcome is already long settled cannot be insured
+  after the fact.
+- **Stale evidence does not settle.** Settlement is open from the
+  window end until 30 days after it. Past that, attestation is
+  rejected as stale and the policy can only be expired for a
+  refund — the same moment expiry opens.
+- **Evidence digest, per policy.** Every finalized attestation
+  round stores an `evidence_digest` on the policy: a SHA-256 over
+  the insured parameters (place, radius, threshold, window), the
+  two bound source URLs, each catalogue's own maximum and count,
+  and the agreed magnitude and count. Policy id, insurer,
+  beneficiary, and payout are not inputs, so two independent
+  policies over the same place and window settling on the same
+  evidence record the identical digest. The digest is an audit
+  record on that policy alone — there is no global registry of
+  used digests, and a later independent policy is never blocked
+  because an earlier one already settled on the same evidence.
 - **Complete evidence.** The maximum is computed over the whole
   feed; there is no excerpt boundary for a qualifying event to hide
   behind.
@@ -79,10 +104,12 @@ ACTIVE / NO_PAYOUT -> EXPIRED (anyone, 30+ days after window end)
 
 A below-threshold attestation inside the first 7 days after the
 window ends leaves the policy ACTIVE and records an observation
-(outcome `OBSERVED`). The attestation record is stored in the policy
-itself — agreed magnitude, quake count, the bound sources read,
-attempt count, verification time — so a reader can audit exactly
-what the payout was based on.
+(outcome `OBSERVED`). More than 30 days after the window ends,
+attestation is rejected as stale — settlement has closed — and
+expiry is the only way out. The attestation record is stored in the
+policy itself — agreed magnitude, quake count, the bound sources
+read, the evidence digest, attempt count, verification time — so a
+reader can audit exactly what the payout was based on.
 
 ## Money rules
 
@@ -106,11 +133,16 @@ Writes (4):
   payout_gen, window_start, window_end, beneficiary)` — payable.
   Latitude/longitude are signed integer microdegrees (23819000 =
   23.819 deg, -33680000 = -33.68 deg). Radius 1..1000 km, threshold
-  30..95 tenths (M3.0..M9.5), payout in whole GEN, window end after
-  window start. The attached value must equal the payout exactly.
+  30..95 tenths (M3.0..M9.5), payout in whole GEN. The window is
+  validated against the current time: end after start, at most 366
+  days long, starting at most 31 days ahead and at most 31 days
+  ago. The attached value must equal the payout exactly.
 - `request_attestation(policy_id)` — run consensus over the bound
   catalogues and settle or record an observation. Only after the
-  window has ended, only while ACTIVE.
+  window has ended and within 30 days of its end, only while
+  ACTIVE. Returns the round's `evidence_digest` alongside the
+  outcome; `get_policy` and `list_policies` expose it on the
+  policy.
 - `cancel_policy(policy_id)` — insurer only, while ACTIVE and before
   coverage starts. Refunds the locked payout to the insurer.
 - `expire_policy(policy_id)` — anyone, 30+ days after window end,
@@ -126,8 +158,9 @@ Views (3):
 
 ## Sources
 
-The two bound sources, in fixed order, are built by the contract
-from the policy fields:
+The two bound sources, in fixed order — USGS FDSN is the
+configured primary source, EMSC FDSN the second — are built by the
+contract from the policy fields:
 
 ```
 https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=<window start>&endtime=<window end>&minmagnitude=<threshold - 2.0>&latitude=<lat>&longitude=<lon>&maxradiuskm=<radius_km>
@@ -141,12 +174,13 @@ EMSC radius is in degrees (about 111 km per degree, rounded up so
 the EMSC circle covers at least the policy radius); USGS takes
 kilometres.
 
-Both bound catalogues must load. A fetch failure, HTTP 429, or a 5xx
-status fails the round as transient; any other non-2xx status or an
-empty body fails it as an external error. Either way nothing settles
-and the policy stays ACTIVE for a later retry. The worked example,
-including the exact bound URLs the contract builds for it, is in
-`DEPLOY_NOTES.md`.
+The primary USGS source must load before a round can settle, and
+both bound catalogues must load. A fetch failure, HTTP 429, or a
+5xx status fails the round as transient; any other non-2xx status
+or an empty body fails it as an external error. Either way nothing
+settles and the policy stays ACTIVE for a later retry. The worked
+example, including the exact bound URLs the contract builds for it,
+is in `DEPLOY_NOTES.md`.
 
 ## Tests
 

@@ -18,11 +18,16 @@ Runs the contract in-process with mocked web and LLM responses
   run_validator() is False rather than re-reading state.
 
 The catalogue sources are bound to the policy: the contract builds
-the USGS and EMSC query URLs itself from the stored coordinates,
-radius, threshold, and window, and request_attestation takes no URL
-from the caller. The mocks below are therefore registered against
-the exact bound URLs, and one test pins those URLs character for
-character.
+the primary USGS and EMSC query URLs itself from the stored
+coordinates, radius, threshold, and window, and request_attestation
+takes no URL from the caller. The mocks below are therefore
+registered against the exact bound URLs, and one test pins those
+URLs character for character. Coverage windows are validated
+against the warped current time (at most 366 days long, starting at
+most 31 days ahead and at most 31 days ago), settlement closes 30
+days after a window ends, and each settled policy records an
+evidence digest on itself alone — a later independent policy over
+the same place and window settles on the same digest.
 
 Every test body runs inside `with vm.activate():`. The context
 manager's exit evicts the SDK modules, which resets the runner's
@@ -54,8 +59,8 @@ LATER_START = 1796860800  # 2026-12-10T00:00:00Z, after warp
 LATER_END = 1796947200  # 2026-12-11T00:00:00Z
 OLD_START = 1795132800  # 2026-11-20T00:00:00Z
 OLD_END = 1795219200  # 2026-11-21T00:00:00Z, ended 16 days before warp
-VERY_OLD_START = 1790812800  # 2026-10-01T00:00:00Z
-VERY_OLD_END = 1790899200  # 2026-10-02T00:00:00Z, ended 66 days before warp
+VERY_OLD_START = 1790812800  # 2026-10-01T00:00:00Z, started 67 days before warp: stale
+VERY_OLD_END = 1790899200  # 2026-10-02T00:00:00Z
 RECENT_END = 1796428800  # 2026-12-05T00:00:00Z, under 7 days before warp
 
 LAT_TAIWAN = 23819000
@@ -87,7 +92,6 @@ def _bound_urls(start_iso, end_iso, minmagnitude="4.0", lat="23.819", lon="121.5
 
 URL_USGS, URL_EMSC = _bound_urls("2026-12-01T00:00:00", "2026-12-02T00:00:00")
 OLD_USGS, OLD_EMSC = _bound_urls("2026-11-20T00:00:00", "2026-11-21T00:00:00")
-VERY_OLD_USGS, VERY_OLD_EMSC = _bound_urls("2026-10-01T00:00:00", "2026-10-02T00:00:00")
 
 
 def _fixture(name):
@@ -205,6 +209,7 @@ def test_create_policy_stores_policy():
         assert policy["agreed_magnitude_tenths"] == 0
         assert policy["quake_count"] == 0
         assert policy["sources"] == []
+        assert policy["evidence_digest"] == ""
         assert policy["has_observation"] is False
         assert policy["attempts"] == 0
         assert policy["created_at"] > 0
@@ -430,7 +435,7 @@ def test_one_bound_source_failing_fails_closed():
             _answer((URL_EMSC, "6.4")),
             statuses={URL_USGS: 503},
         )
-        with vm.expect_revert("[TRANSIENT] USGS catalogue is temporarily unavailable"):
+        with vm.expect_revert("[TRANSIENT] primary USGS catalogue is temporarily unavailable"):
             _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "ACTIVE"
         assert contract.get_policy(1)["attempts"] == 0
@@ -452,7 +457,7 @@ def test_one_bound_source_failing_fails_closed():
             {URL_USGS: "", URL_EMSC: _fixture("emsc-m6.4.json")},
             _answer((URL_EMSC, "6.4")),
         )
-        with vm.expect_revert("[EXTERNAL] USGS catalogue returned an empty response"):
+        with vm.expect_revert("[EXTERNAL] primary USGS catalogue returned an empty response"):
             _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "ACTIVE"
         assert contract.get_policy(1)["pool_balance"] == 5 * ONE_GEN
@@ -536,12 +541,14 @@ def test_attestation_paid_path():
         assert result["sources_loaded"] == 2
         assert result["sources_failed"] == 0
         assert result["attempts"] == 1
+        assert len(result["evidence_digest"]) == 64
 
         policy = contract.get_policy(1)
         assert policy["status"] == "PAID"
         assert policy["agreed_magnitude_tenths"] == 64
         assert policy["quake_count"] == 2
         assert policy["sources"] == [URL_USGS, URL_EMSC]
+        assert policy["evidence_digest"] == result["evidence_digest"]
         assert policy["has_observation"] is True
         assert policy["attested_at"] > 0
         assert policy["attested_by"] == to_hex(insurer)
@@ -1015,10 +1022,10 @@ def test_expire_policy_happy_path():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(
-            contract, vm, insurer, beneficiary,
-            window_start=VERY_OLD_START, window_end=VERY_OLD_END,
-        )
+        _create_policy(contract, vm, insurer, beneficiary)
+        # More than 30 days past the 2026-12-02 window end: settlement
+        # has closed and expiry is open.
+        vm.warp("2027-01-05T00:00:00Z")
 
         vm.sender = stranger
         result = contract.expire_policy(1)
@@ -1035,16 +1042,17 @@ def test_expire_policy_after_no_payout():
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
         _create_policy(
-            contract, vm, insurer, beneficiary,
-            window_start=VERY_OLD_START, window_end=VERY_OLD_END,
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
         )
         _mock_attest(
             vm,
-            {VERY_OLD_USGS: _fixture("usgs-m5.1.json"), VERY_OLD_EMSC: _fixture("emsc-m5.1.json")},
-            _answer((VERY_OLD_USGS, "5.1"), (VERY_OLD_EMSC, "5.1")),
+            {OLD_USGS: _fixture("usgs-m5.1.json"), OLD_EMSC: _fixture("emsc-m5.1.json")},
+            _answer((OLD_USGS, "5.1"), (OLD_EMSC, "5.1")),
         )
         _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "NO_PAYOUT"
+        # Past window end (2026-11-21) + 30 days.
+        vm.warp("2026-12-23T00:00:00Z")
 
         vm.sender = stranger
         result = contract.expire_policy(1)
@@ -1081,17 +1089,14 @@ def test_expire_paid_or_cancelled_policy_reverts():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
-        _create_policy(
-            contract, vm, insurer, beneficiary,
-            window_start=VERY_OLD_START, window_end=VERY_OLD_END,
-        )
+        _create_policy(contract, vm, insurer, beneficiary)
         _create_policy(
             contract, vm, insurer, beneficiary, window_start=LATER_START, window_end=LATER_END
         )
         _mock_attest(
             vm,
-            {VERY_OLD_USGS: _fixture("usgs-m6.4.json"), VERY_OLD_EMSC: _fixture("emsc-m6.4.json")},
-            _answer((VERY_OLD_USGS, "6.4"), (VERY_OLD_EMSC, "6.4")),
+            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
         )
         _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "PAID"
@@ -1107,6 +1112,206 @@ def test_expire_paid_or_cancelled_policy_reverts():
             contract.expire_policy(2)
         with vm.expect_revert("[EXPECTED] policy does not exist"):
             contract.expire_policy(999)
+
+
+
+# -- evidence digest, window validity, primary source --------------------
+
+
+def test_later_independent_policy_settles_on_same_digest():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        # Two independent policies over the same place, radius,
+        # threshold, and window. They differ in beneficiary and
+        # payout, which are not digest inputs.
+        _create_policy(contract, vm, insurer, beneficiary, payout_gen=5)
+        _create_policy(contract, vm, insurer, stranger, payout_gen=3)
+        bodies = {
+            URL_USGS: _fixture("usgs-m6.4.json"),
+            URL_EMSC: _fixture("emsc-m6.4.json"),
+        }
+        answer = _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4"))
+
+        _mock_attest(vm, bodies, answer)
+        first = _attest(contract, 1)
+        assert first["status"] == "PAID"
+        assert len(first["evidence_digest"]) == 64
+
+        # The later policy settles on the very same evidence: the
+        # first policy's digest does not block it, and it records
+        # the identical digest on itself.
+        _mock_attest(vm, bodies, answer)
+        second = _attest(contract, 2)
+        assert second["status"] == "PAID"
+        assert second["evidence_digest"] == first["evidence_digest"]
+
+        policies = contract.list_policies()["policies"]
+        assert policies[0]["evidence_digest"] == policies[1]["evidence_digest"]
+        assert policies[0]["pool_balance"] == 0
+        assert policies[1]["pool_balance"] == 0
+        stats = contract.stats()
+        assert stats["paid"] == 2
+        assert stats["total_paid"] == 8 * ONE_GEN
+
+
+def test_evidence_digest_binds_threshold_and_readings():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(contract, vm, insurer, beneficiary, threshold=60)
+        # Same place and window, lower threshold: the bound magnitude
+        # filter (and so the bound URLs) and the insured parameters
+        # differ, so the digest must differ on the same readings.
+        _create_policy(contract, vm, insurer, beneficiary, threshold=50)
+        low_usgs, low_emsc = _bound_urls(
+            "2026-12-01T00:00:00", "2026-12-02T00:00:00", minmagnitude="3.0"
+        )
+        body = _feed("6.4", "5.1")
+
+        _mock_attest(
+            vm, {URL_USGS: body, URL_EMSC: body},
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
+        )
+        first = _attest(contract, 1)
+        _mock_attest(
+            vm, {low_usgs: body, low_emsc: body},
+            _answer((low_usgs, "6.4"), (low_emsc, "6.4")),
+        )
+        second = _attest(contract, 2)
+
+        assert first["status"] == "PAID"
+        assert second["status"] == "PAID"
+        assert second["evidence_digest"] != first["evidence_digest"]
+
+
+def test_create_policy_rejects_stale_window():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+
+        # Started 67 days before the warped current time: a stale
+        # period whose outcome is already knowable.
+        vm.sender = insurer
+        vm.value = 5 * ONE_GEN
+        with vm.expect_revert(
+            "[EXPECTED] coverage window is stale: it started more than 31 days ago"
+        ):
+            contract.create_policy(
+                LAT_TAIWAN, LON_TAIWAN, 100, 60, 5,
+                VERY_OLD_START, VERY_OLD_END, beneficiary,
+            )
+        vm.value = 0
+        assert contract.stats()["policies"] == 0
+
+
+def test_create_policy_rejects_overlong_and_far_ahead_windows():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        warp_ts = 1796601600  # 2026-12-07T00:00:00Z
+
+        vm.sender = insurer
+        vm.value = 5 * ONE_GEN
+        # 367 days long.
+        with vm.expect_revert("[EXPECTED] coverage window must be 366 days or shorter"):
+            contract.create_policy(
+                LAT_TAIWAN, LON_TAIWAN, 100, 60, 5,
+                warp_ts + 86400, warp_ts + 86400 + 367 * 86400, beneficiary,
+            )
+        # Starts 32 days ahead.
+        with vm.expect_revert("[EXPECTED] coverage window starts more than 31 days ahead"):
+            contract.create_policy(
+                LAT_TAIWAN, LON_TAIWAN, 100, 60, 5,
+                warp_ts + 32 * 86400, warp_ts + 33 * 86400, beneficiary,
+            )
+        vm.value = 0
+        assert contract.stats()["policies"] == 0
+
+        # The boundaries themselves are accepted: 366 days long
+        # starting tomorrow, and a window starting 31 days ahead.
+        _create_policy(
+            contract, vm, insurer, beneficiary,
+            window_start=warp_ts + 86400,
+            window_end=warp_ts + 86400 + 366 * 86400,
+        )
+        _create_policy(
+            contract, vm, insurer, beneficiary,
+            window_start=warp_ts + 31 * 86400,
+            window_end=warp_ts + 32 * 86400,
+        )
+        assert contract.stats()["policies"] == 2
+
+
+def test_attestation_after_settlement_validity_is_stale():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
+        # Window ended 2026-11-21; settlement closed 30 days later.
+        vm.warp("2026-12-23T00:00:00Z")
+        _mock_attest(
+            vm,
+            {OLD_USGS: _fixture("usgs-m6.4.json"), OLD_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((OLD_USGS, "6.4"), (OLD_EMSC, "6.4")),
+        )
+
+        # Even a qualifying reading is stale evidence now: rejected,
+        # nothing settles, no digest is recorded.
+        with vm.expect_revert(
+            "[EXPECTED] coverage window is stale: settlement closed "
+            "30 days after it ended"
+        ):
+            _attest(contract, 1)
+        policy = contract.get_policy(1)
+        assert policy["status"] == "ACTIVE"
+        assert policy["attempts"] == 0
+        assert policy["evidence_digest"] == ""
+        assert policy["pool_balance"] == 5 * ONE_GEN
+
+        # Expiry is the terminal path out, refunding the insurer.
+        vm.sender = stranger
+        result = contract.expire_policy(1)
+        assert result["status"] == "EXPIRED"
+        assert result["refunded"] == 5 * ONE_GEN
+
+
+def test_primary_usgs_unavailable_fails_closed():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(contract, vm, insurer, beneficiary)
+
+        # The configured primary USGS source is down. EMSC loads and
+        # shows a qualifying quake, but the round must not settle
+        # without the primary.
+        _mock_attest(
+            vm,
+            {URL_USGS: "", URL_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((URL_EMSC, "6.4")),
+            statuses={URL_USGS: 503},
+        )
+        with vm.expect_revert(
+            "[TRANSIENT] primary USGS catalogue is temporarily unavailable"
+        ):
+            _attest(contract, 1)
+        policy = contract.get_policy(1)
+        assert policy["status"] == "ACTIVE"
+        assert policy["attempts"] == 0
+        assert policy["evidence_digest"] == ""
+        assert policy["pool_balance"] == 5 * ONE_GEN
+
+        # Once the primary loads again, the retry settles normally.
+        _mock_attest(
+            vm,
+            {URL_USGS: _fixture("usgs-m6.4.json"), URL_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4")),
+        )
+        result = _attest(contract, 1)
+        assert result["status"] == "PAID"
+        assert len(result["evidence_digest"]) == 64
 
 
 # -- views -----------------------------------------------------------------

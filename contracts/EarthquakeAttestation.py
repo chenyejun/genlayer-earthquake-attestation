@@ -11,14 +11,23 @@ the threshold happened — no claim form, no adjuster, no argument about
 whether the ground shook hard enough.
 
 The evidence sources are bound to the policy. The contract itself
-builds the two catalogue query URLs — USGS FDSN first, EMSC FDSN
-second — from the policy's stored coordinates, radius, threshold, and
-window, and request_attestation takes no URL from the caller. Nobody
-can settle a policy with an arbitrary or misleading feed: not a query
-for another place, not a wider radius, not a different window, not a
-feed the caller controls. Both bound catalogues must load for a round
-to settle; if either cannot be fetched, the round fails closed, the
-policy stays ACTIVE, and no money moves.
+builds the two catalogue query URLs — the configured primary source,
+USGS FDSN, first, and EMSC FDSN second — from the policy's stored
+coordinates, radius, threshold, and window, and request_attestation
+takes no URL from the caller. Nobody can settle a policy with an
+arbitrary or misleading feed: not a query for another place, not a
+wider radius, not a different window, not a feed the caller controls.
+The primary USGS source must load before a round can settle, and the
+EMSC catalogue must load too; if either cannot be fetched, the round
+fails closed, the policy stays ACTIVE, and no money moves.
+
+Coverage windows are validated against the current time at creation:
+a window runs at most 366 days, starts at most 31 days ahead, and
+started at most 31 days ago, so a stale period whose outcome is
+already long settled cannot be insured after the fact. Settlement
+itself is only open for 30 days after the window ends; after that
+the evidence is stale, attestation is rejected, and the policy can
+only be expired for a refund.
 
 Why consensus: whether a qualifying quake happened is a fact published
 on public seismic catalogues, but any single catalogue can revise a
@@ -54,8 +63,14 @@ end + 7 days), so it can be retried after a revision or a late
 report; from window end + 7 days it settles the policy as NO_PAYOUT
 with the funds still locked. Either way the attestation record is
 stored in the policy itself — agreed magnitude, quake count, the
-bound sources checked, and verification time — so a reader can audit
-exactly what the payout was based on.
+bound sources checked, an evidence digest, and verification time —
+so a reader can audit exactly what the payout was based on. The
+digest is a SHA-256 over the policy's insured parameters (place,
+radius, threshold, window) and the two catalogues' agreed readings,
+recorded on that policy alone. There is no global registry of used
+digests: a later, independent policy over the same place and window
+settles on the same evidence and records the same digest, and is
+never blocked because an earlier policy already did.
 
 Cancellation is only possible before coverage starts. Once the
 window has begun the insurer cannot pull the cover back — that is
@@ -65,6 +80,7 @@ days anyone can expire an ACTIVE or NO_PAYOUT policy and the locked
 funds return to the insurer.
 """
 
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -108,9 +124,12 @@ MAX_THRESHOLD_TENTHS = u256(95)
 MIN_MAGNITUDE_TENTHS = -100
 MAX_MAGNITUDE_TENTHS = 120
 
-# The two bound catalogues, always in this order: USGS FDSN first,
-# EMSC FDSN second. Both must load; there is no one-feed payout.
+# The two bound catalogues, always in this order: the configured
+# primary source, USGS FDSN, first, and EMSC FDSN second. The
+# primary must load before a round can settle, and both must load;
+# there is no one-feed payout.
 SOURCES_REQUIRED = 2
+PRIMARY_SOURCE_NAME = "primary USGS"
 # The bound query filters magnitudes two whole magnitudes below the
 # policy threshold, so near-threshold readings are still recorded
 # while the response size stays bounded. The filter is derived from
@@ -126,13 +145,28 @@ EXTRACT_SLICE_LEAD_CHARS = 40
 EXTRACT_SLICE_TAIL_CHARS = 160
 MAX_EXCERPT_CHARS = 6000
 
+# Coverage-window validity, always judged against the current time:
+# a window runs at most 366 days (annual cover), starts at most 31
+# days ahead, and started at most 31 days ago. Anything older is a
+# stale period whose outcome is already knowable, and insuring it
+# after the fact is exactly what this rejects.
+MAX_COVERAGE_SECONDS = u256(366 * 86400)
+MAX_COVERAGE_LEAD_SECONDS = u256(31 * 86400)
+MAX_COVERAGE_BACKDATE_SECONDS = u256(31 * 86400)
+
 # A below-threshold attestation finalizes as NO_PAYOUT only from
 # window end + 7 days; before that it records an observation and the
 # policy stays ACTIVE for a retry once catalogue data settles.
 FINALIZE_WAIT_SECONDS = u256(7 * 86400)
-# From window end + 30 days an ACTIVE or NO_PAYOUT policy can be
-# expired and the locked payout refunded, so funds are never locked
-# forever and the finalize window is never cut off by an expiry.
+# Settlement closes 30 days after the window ends: past that the
+# catalogue evidence for the window is stale and attestation is
+# rejected rather than settled on. The finalize window (7 to 30
+# days after the end) sits inside the settlement window, so a
+# below-threshold reading can always finalize before it closes.
+SETTLEMENT_VALIDITY_SECONDS = u256(30 * 86400)
+# From window end + 30 days — the moment settlement closes — an
+# ACTIVE or NO_PAYOUT policy can be expired and the locked payout
+# refunded, so funds are never locked forever.
 EXPIRE_WAIT_SECONDS = u256(30 * 86400)
 
 POLICY_ACTIVE = "ACTIVE"
@@ -175,6 +209,12 @@ class Policy:
     # The bound sources the latest round checked, joined with "\n":
     # always the contract-built USGS and EMSC query URLs.
     sources: str
+    # SHA-256 over the insured parameters and the agreed readings of
+    # the latest attestation round, hex encoded; empty until the
+    # first round finalizes. Recorded on this policy alone — never
+    # entered into any global used-digest registry — so a later
+    # independent policy can settle on the same evidence.
+    evidence_digest: str
     has_observation: u256
     attempts: u256
     last_attempt_at: u256
@@ -311,6 +351,49 @@ def _leader_error_is_agreeable(leaders_res, judge) -> bool:
     return False
 
 
+def _validate_coverage_window(window_start: u256, window_end: u256, now: u256) -> None:
+    """Validate a coverage window against the current time.
+
+    The window must be a real, bounded, current period: it ends
+    after it starts, runs at most 366 days, starts no more than 31
+    days ahead, and started no more than 31 days ago. Anything older
+    is a stale period whose outcome is already knowable, and
+    insuring it after the fact is exactly what this rejects.
+    """
+    if window_end <= window_start:
+        _fail(ERR_EXPECTED, "window end must be after window start")
+    if window_end - window_start > MAX_COVERAGE_SECONDS:
+        _fail(ERR_EXPECTED, "coverage window must be 366 days or shorter")
+    if window_start + MAX_COVERAGE_BACKDATE_SECONDS < now:
+        _fail(
+            ERR_EXPECTED,
+            "coverage window is stale: it started more than 31 days ago",
+        )
+    if window_start > now + MAX_COVERAGE_LEAD_SECONDS:
+        _fail(
+            ERR_EXPECTED,
+            "coverage window starts more than 31 days ahead",
+        )
+
+
+def _evidence_digest(parts) -> str:
+    """SHA-256 over the evidence one policy settled on, hex encoded.
+
+    The parts bind the digest to this policy's insured parameters
+    and to the two catalogues' agreed readings, so the same evidence
+    over the same parameters always produces the same digest. The
+    digest is recorded on the policy that settled on it — an audit
+    record for that policy, never a global uniqueness key — so a
+    later independent policy over the same place and window is not
+    blocked by an earlier policy's digest.
+    """
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(str(part).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
 # --------------------------------------------------------------------------
 # Bound source construction. The two catalogue query URLs are built
 # here from the policy's stored fields — coordinates, radius,
@@ -401,7 +484,7 @@ def _radius_degrees(radius_km) -> str:
 
 def _source_urls(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end) -> list:
     """The two bound catalogue query URLs for one policy, in fixed
-    order: USGS FDSN first, EMSC FDSN second.
+    order: the primary USGS FDSN first, EMSC FDSN second.
 
     Location, radius, time window, and the minimum-magnitude filter
     all come from the policy. The filter sits two whole magnitudes
@@ -732,7 +815,8 @@ def _build_quake_prompt(lat_micro, lon_micro, radius_km, window_start, window_en
         "Answer with JSON only, using exactly one key:\n"
         '- "sources": a list of objects with keys "source" and '
         '"max_magnitude_raw"\n\n'
-        "The first excerpt is the USGS FDSN catalogue answer for the "
+        "The first excerpt is the primary USGS FDSN catalogue answer "
+        "for the "
         "insured place, radius, and window; the second excerpt is the "
         "EMSC FDSN catalogue answer for the same query. Each excerpt "
         "shows slices around the largest magnitude entries in that "
@@ -771,8 +855,9 @@ def _build_quake_prompt(lat_micro, lon_micro, radius_km, window_start, window_en
 def _fetch_bound_source(url: str, name: str) -> str:
     """Fetch one bound catalogue, failing closed on any problem.
 
-    Both bound catalogues must load for a round to settle — there is
-    no one-feed payout. A network error, 429 or 5xx is [TRANSIENT]
+    The primary USGS catalogue must load before a round can settle,
+    and both bound catalogues must load — there is no one-feed
+    payout. A network error, 429 or 5xx is [TRANSIENT]
     (worth retrying); any other non-2xx or an empty body is
     [EXTERNAL]. Either way the policy stays ACTIVE and nothing
     settles. Any 2xx counts as loaded: a feed that returns 202 with
@@ -808,7 +893,7 @@ def _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, wind
     gl.vm.UserError on failure, and never returns a one-source
     reading."""
     urls = _source_urls(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end)
-    names = ["USGS", "EMSC"]
+    names = [PRIMARY_SOURCE_NAME, "EMSC"]
     scans = []
     excerpts = []
     for index in range(len(urls)):
@@ -859,6 +944,7 @@ def _policy_to_dict(policy: Policy) -> dict:
         "agreed_magnitude_tenths": policy.agreed_magnitude_tenths,
         "quake_count": policy.quake_count,
         "sources": policy.sources.split("\n") if policy.sources != "" else [],
+        "evidence_digest": policy.evidence_digest,
         "has_observation": policy.has_observation == u256(1),
         "attempts": policy.attempts,
         "last_attempt_at": policy.last_attempt_at,
@@ -876,8 +962,10 @@ class EarthquakeAttestation(gl.Contract):
     A policy pays at most once. While catalogue data is still
     settling, a below-threshold attestation only records an
     observation and the policy stays ACTIVE for a retry; from window
-    end + 7 days a below-threshold reading settles it as NO_PAYOUT.
-    The attestation record is stored in the policy itself and stays
+    end + 7 days a below-threshold reading settles it as NO_PAYOUT,
+    and settlement closes 30 days after the window ends. The
+    attestation record — including the evidence digest, recorded on
+    this policy alone — is stored in the policy itself and stays
     readable as history.
     """
 
@@ -973,10 +1061,14 @@ class EarthquakeAttestation(gl.Contract):
         integer microdegrees (23819000 = 23.819 deg, -33680000 =
         -33.68 deg). The payout is in whole GEN and the attached value
         must equal it exactly, so the contract never holds unaccounted
-        dust. The evidence sources are bound here by construction:
-        attestation reads the USGS and EMSC catalogue queries the
-        contract builds from these stored fields, and no caller can
-        substitute another feed later. Returns the new policy id."""
+        dust. The coverage window is validated against the current
+        time: at most 366 days long, starting at most 31 days ahead
+        and at most 31 days ago, so a stale period cannot be insured
+        after the fact. The evidence sources are bound here by
+        construction: attestation reads the primary USGS and EMSC
+        catalogue queries the contract builds from these stored
+        fields, and no caller can substitute another feed later.
+        Returns the new policy id."""
         # Coerce numeric arguments up front, before any arithmetic,
         # comparison, or storage (see _as_u256 / _as_i256): Studio's
         # write form can deliver them as strings.
@@ -1006,8 +1098,8 @@ class EarthquakeAttestation(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] payout must be greater than zero")
         if payout_gen > MAX_PAYOUT_GEN:
             raise gl.vm.UserError("[EXPECTED] payout is too large")
-        if window_end <= window_start:
-            raise gl.vm.UserError("[EXPECTED] window end must be after window start")
+        now = _now_seconds()
+        _validate_coverage_window(window_start, window_end, now)
         payout_amount = payout_gen * ONE_GEN
         if payout_amount != gl.message.value:
             raise gl.vm.UserError("[EXPECTED] locked value must equal the payout amount")
@@ -1029,10 +1121,11 @@ class EarthquakeAttestation(gl.Contract):
             agreed_magnitude_tenths=u256(0),
             quake_count=u256(0),
             sources="",
+            evidence_digest="",
             has_observation=u256(0),
             attempts=u256(0),
             last_attempt_at=u256(0),
-            created_at=_now_seconds(),
+            created_at=now,
             attested_at=u256(0),
             attested_by=Address(bytes(20)),
         )
@@ -1046,16 +1139,20 @@ class EarthquakeAttestation(gl.Contract):
         Anyone may call this: the caller decides nothing, consensus
         does, and the caller supplies no URL — both catalogue query
         URLs are built by the contract from the policy's stored
-        coordinates, radius, threshold, and window (USGS FDSN first,
-        EMSC FDSN second). The policy must be ACTIVE and its window
-        must have ended. The leader and each validator fetch both
+        coordinates, radius, threshold, and window (the primary USGS
+        FDSN first, EMSC FDSN second). The policy must be ACTIVE, its
+        window must have ended, and settlement must still be open:
+        more than 30 days after the window ends the evidence is
+        stale and attestation is rejected, leaving expiry as the
+        only way out. The leader and each validator fetch both
         bound catalogues, scan every magnitude entry in each complete
         feed, and transcribe the maximum token; the round only
         finalizes when both sides agree exactly on the agreed
         magnitude (the minimum across the two catalogues' maxima),
-        the quake count, and how many sources loaded. If either
-        catalogue cannot be loaded, the round fails closed and the
-        policy stays ACTIVE, so the attestation can be retried.
+        the quake count, and how many sources loaded. If the primary
+        USGS catalogue — or the EMSC catalogue — cannot be loaded,
+        the round fails closed and the policy stays ACTIVE, so the
+        attestation can be retried.
 
         Settlement is deterministic: an agreed magnitude at or above
         the threshold pays the locked payout to the beneficiary at
@@ -1063,7 +1160,11 @@ class EarthquakeAttestation(gl.Contract):
         leaves the policy ACTIVE while catalogue data settles (before
         window end + 7 days), so it can be retried after a revision;
         from window end + 7 days it settles the policy as NO_PAYOUT
-        with the funds still locked.
+        with the funds still locked. Every finalized round stores an
+        evidence digest on this policy, binding its insured
+        parameters to the agreed readings; the digest is never
+        entered into a global registry, so a later independent
+        policy settles on the same evidence with the same digest.
         """
         policy_id = _as_u256(policy_id, "policy id")
         policy = self._require_policy(policy_id)
@@ -1072,6 +1173,11 @@ class EarthquakeAttestation(gl.Contract):
         now = _now_seconds()
         if now < policy.window_end:
             raise gl.vm.UserError("[EXPECTED] policy window has not ended yet")
+        if now > policy.window_end + SETTLEMENT_VALIDITY_SECONDS:
+            raise gl.vm.UserError(
+                "[EXPECTED] coverage window is stale: settlement closed "
+                "30 days after it ended"
+            )
         # Storage cannot be read inside a nondet block: copy first,
         # then hand the consensus round plain in-memory values.
         policy_mem = gl.storage.copy_to_memory(policy)
@@ -1096,9 +1202,34 @@ class EarthquakeAttestation(gl.Contract):
             _fail(ERR_EXPECTED, "consensus result failed attestation verification")
         agreed_mag = u256(int(result["max_magnitude_tenths"]))
         agreed_count = u256(int(result["quake_count"]))
+        # Bind this round's evidence to this policy: the insured
+        # parameters, the two bound source URLs, each catalogue's
+        # own maximum and count, and the agreed readings. Policy id,
+        # insurer, beneficiary, and payout are deliberately not
+        # inputs, so a later independent policy over the same place
+        # and window, settling on the same evidence, records the
+        # identical digest — and nothing here checks the digest
+        # against any other policy's, so it can never block one.
+        digest_parts = [
+            "earthquake-attestation-evidence-v1",
+            int(lat_micro),
+            int(lon_micro),
+            int(radius_km),
+            int(threshold_tenths),
+            int(window_start),
+            int(window_end),
+        ]
+        for entry in result["per_source"]:
+            digest_parts.append(entry["source"])
+            digest_parts.append(int(entry["max_magnitude_tenths"]))
+            digest_parts.append(int(entry["quake_count"]))
+        digest_parts.append(int(agreed_mag))
+        digest_parts.append(int(agreed_count))
+        evidence_digest = _evidence_digest(digest_parts)
         policy.agreed_magnitude_tenths = agreed_mag
         policy.quake_count = agreed_count
         policy.sources = "\n".join(bound)
+        policy.evidence_digest = evidence_digest
         policy.has_observation = u256(1)
         policy.attempts = policy.attempts + u256(1)
         policy.last_attempt_at = now
@@ -1127,6 +1258,7 @@ class EarthquakeAttestation(gl.Contract):
             "quake_count": agreed_count,
             "sources_loaded": u256(int(result["sources_loaded"])),
             "sources_failed": u256(int(result["sources_failed"])),
+            "evidence_digest": evidence_digest,
             "attempts": policy.attempts,
         }
 
@@ -1166,7 +1298,8 @@ class EarthquakeAttestation(gl.Contract):
         locked payout.
 
         Anyone may call this, once more than 30 days have passed since
-        the window ended, while the policy is ACTIVE or NO_PAYOUT.
+        the window ended — the point where settlement closes and the
+        evidence goes stale — while the policy is ACTIVE or NO_PAYOUT.
         The locked payout goes back to the insurer in one transfer.
         A PAID policy cannot expire: its payout is already gone.
         """
