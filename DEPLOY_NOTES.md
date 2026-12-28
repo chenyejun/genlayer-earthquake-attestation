@@ -257,7 +257,12 @@ deploy day minus 1 day at 00:00 UTC.
   recorded but does not settle: the policy stays ACTIVE and can be
   re-attested if the catalogues revise. Verify with
   `get_policy(5)`: `has_observation` is `true`, `attested_at` is
-  `0`, `pool_balance` is `2000000000000000000`.
+  `0`, `pool_balance` is `2000000000000000000`. For a quiet window
+  like London's, EMSC may answer HTTP 204 with an empty body while
+  USGS answers 200 with `features: []`; 204 is the FDSN catalogue's
+  legitimate empty answer (no events matched), counts as zero
+  quakes from that source, and this step still lands on `OBSERVED`
+  as above — only an empty body on a 200 fails closed.
 - Call `expire_policy(5)`: reverts with
   `[EXPECTED] policy cannot expire yet` — expiry opens 30 days
   after the window ends.
@@ -306,7 +311,12 @@ demonstrations live in `tests/direct/test_earthquake_attestation.py`:
   stays ACTIVE with no digest recorded and the funds locked, and a
   retry once the primary loads again settles PAID.
   `test_one_bound_source_failing_fails_closed` covers the other
-  failure shapes (EMSC 404, an empty primary body) the same way.
+  failure shapes (EMSC 404, an empty primary body on a 200) the
+  same way. The 204 no-data answer is covered by
+  `test_204_no_data_quiet_window_observed_then_no_payout` (EMSC 204
+  with USGS `features: []` observes, then finalizes NO_PAYOUT) and
+  `test_204_empty_source_pulls_min_to_zero` (a 204 primary pulls
+  the agreed minimum to 0 against a qualifying EMSC reading).
 - A qualifying M7.4 sitting at entry 41 of a 45-event catalogue is
   found and pays (`test_qualifying_event_beyond_entry_40_is_not_missed`),
   and so is the sharper case: forty M5.1 entries followed by an

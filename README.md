@@ -190,10 +190,15 @@ kilometres.
 The primary USGS source must load before a round can settle, and
 both bound catalogues must load. A fetch failure, HTTP 429, or a
 5xx status fails the round as transient; any other non-2xx status,
-an empty body, or a body that is not well-formed catalogue JSON
-(not JSON, no `features` list, a magnitude that is neither a number
-nor null) fails it as an external error. Either way nothing settles
-and the policy stays ACTIVE for a later retry. The worked
+an empty body on a 200, or a body that is not well-formed catalogue
+JSON (not JSON, no `features` list, a magnitude that is neither a
+number nor null) fails it as an external error. Either way nothing
+settles and the policy stays ACTIVE for a later retry. HTTP 204 is
+the exception that is evidence rather than failure: in FDSN
+semantics it is the catalogue's legitimate empty answer — the query
+matched no events — so that source counts as zero quakes with no
+maximum and takes part in the agreed minimum, while an empty body
+on a 200 stays a malformed response that fails closed. The worked
 example, including the exact bound URLs the contract builds for it,
 is in `DEPLOY_NOTES.md`.
 
