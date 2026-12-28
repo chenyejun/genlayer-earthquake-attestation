@@ -451,7 +451,11 @@ def test_one_bound_source_failing_fails_closed():
             _attest(contract, 1)
         assert contract.get_policy(1)["status"] == "ACTIVE"
 
-        # An empty body from a bound source fails closed too.
+        # An empty body on a 200 (the mock default) from a bound
+        # source fails closed too: that status promises a document,
+        # so a missing one is malformed, not a quiet window. The
+        # 204 no-data answer is the legitimate empty reply and is
+        # covered by the 204 tests below.
         _mock_attest(
             vm,
             {URL_USGS: "", URL_EMSC: _fixture("emsc-m6.4.json")},
@@ -756,6 +760,86 @@ def test_attestation_quiet_window_is_no_payout():
         assert result["agreed_magnitude_tenths"] == 0
         assert result["quake_count"] == 0
         assert contract.get_policy(1)["pool_balance"] == 5 * ONE_GEN
+
+
+def test_204_no_data_quiet_window_observed_then_no_payout():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        # Window ended 5 days before warp: inside the finalize wait.
+        _create_policy(contract, vm, insurer, beneficiary)
+        # A quiet window as the live catalogues answer it: USGS
+        # returns 200 with an empty feature list, EMSC returns
+        # 204 No Content with an empty body — in FDSN semantics
+        # that is the catalogue's legitimate "no events" answer,
+        # not a fetch failure.
+        _mock_attest(
+            vm,
+            {URL_USGS: _fixture("usgs-quiet.json"), URL_EMSC: ""},
+            _answer((URL_USGS, "null"), (URL_EMSC, "null")),
+            statuses={URL_EMSC: 204},
+        )
+
+        result = _attest(contract, 1)
+
+        # Recorded as an observation, exactly like a 200 empty
+        # feature list from both sources.
+        assert result["outcome"] == "OBSERVED"
+        assert result["status"] == "ACTIVE"
+        assert result["agreed_magnitude_tenths"] == 0
+        assert result["quake_count"] == 0
+        policy = contract.get_policy(1)
+        assert policy["status"] == "ACTIVE"
+        assert policy["has_observation"] is True
+        assert policy["pool_balance"] == 5 * ONE_GEN
+
+        # Past window end + 7 days, the same pair of answers
+        # finalizes as NO_PAYOUT: a quiet window can reach a
+        # terminal state instead of failing closed forever.
+        vm.warp("2026-12-10T00:00:00Z")
+        _mock_attest(
+            vm,
+            {URL_USGS: _fixture("usgs-quiet.json"), URL_EMSC: ""},
+            _answer((URL_USGS, "null"), (URL_EMSC, "null")),
+            statuses={URL_EMSC: 204},
+        )
+        result = _attest(contract, 1)
+
+        assert result["outcome"] == "NO_PAYOUT"
+        assert result["status"] == "NO_PAYOUT"
+        assert result["agreed_magnitude_tenths"] == 0
+        assert result["quake_count"] == 0
+        assert contract.get_policy(1)["pool_balance"] == 5 * ONE_GEN
+
+
+def test_204_empty_source_pulls_min_to_zero():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
+        # The primary USGS catalogue answers 204 (no events) while
+        # EMSC lists a qualifying M6.4. The empty source is a real
+        # reading of zero, so the agreed minimum is 0 and one
+        # catalogue alone cannot trigger a payout.
+        _mock_attest(
+            vm,
+            {OLD_USGS: "", OLD_EMSC: _fixture("emsc-m6.4.json")},
+            _answer((OLD_USGS, "null"), (OLD_EMSC, "6.4")),
+            statuses={OLD_USGS: 204},
+        )
+
+        result = _attest(contract, 1)
+
+        assert result["status"] == "NO_PAYOUT"
+        assert result["agreed_magnitude_tenths"] == 0
+        assert result["quake_count"] == 0
+        policy = contract.get_policy(1)
+        assert policy["status"] == "NO_PAYOUT"
+        assert policy["pool_balance"] == 5 * ONE_GEN
+        assert contract.stats()["paid"] == 0
+        assert contract.stats()["total_paid"] == 0
 
 
 def test_attestation_min_across_sources_rules():
