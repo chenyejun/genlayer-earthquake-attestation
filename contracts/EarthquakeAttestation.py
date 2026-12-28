@@ -19,7 +19,12 @@ arbitrary or misleading feed: not a query for another place, not a
 wider radius, not a different window, not a feed the caller controls.
 The primary USGS source must load before a round can settle, and the
 EMSC catalogue must load too; if either cannot be fetched, the round
-fails closed, the policy stays ACTIVE, and no money moves.
+fails closed, the policy stays ACTIVE, and no money moves. An HTTP
+204 answer is a loaded catalogue, not a failure: in FDSN semantics
+204 means the query matched no events, so that source counts as zero
+quakes with no maximum and still takes part in the agreed minimum.
+An empty body on a 200 is different — a malformed response — and
+still fails closed.
 
 Coverage windows are validated against the current time at creation:
 a window runs at most 366 days, starts at most 31 days ahead, and
@@ -718,7 +723,7 @@ def _parse_catalogue_magnitudes(text: str, name: str) -> list:
     return entries
 
 
-def _extract_excerpt(entries: list) -> str:
+def _extract_excerpt(entries: list, no_data: bool = False) -> str:
     """Bounded excerpt listing the largest parsed magnitude entries.
 
     The header states how many numeric magnitude entries the feed
@@ -727,11 +732,20 @@ def _extract_excerpt(entries: list) -> str:
     their magnitude token exactly as printed, so the model can
     transcribe the maximum token. When the feed holds no numeric
     magnitude, the excerpt says so, and the model reports no
-    magnitude. The excerpt bounds the prompt only; the maximum and
-    count themselves come from the complete parse, never from what
-    fits in the excerpt.
+    magnitude. A catalogue that answered 204 (no data) is stated as
+    such — this source has no events for the query — so the model
+    transcribes "null" for it exactly as for an empty feature list.
+    The excerpt bounds the prompt only; the maximum and count
+    themselves come from the complete parse, never from what fits
+    in the excerpt.
     """
     if len(entries) == 0:
+        if no_data:
+            return (
+                "magnitude entries in this source: 0\n"
+                "(this catalogue answered no data: it has no events "
+                "for this query)"
+            )
         return "magnitude entries in this source: 0\n(no numeric magnitude entries)"
     ranked = sorted(entries, key=lambda entry: (-entry[2], entry[0]))
     shown = sorted(ranked[:EXTRACT_MAX_ENTRIES], key=lambda entry: entry[0])
@@ -934,16 +948,29 @@ def _build_quake_prompt(lat_micro, lon_micro, radius_km, window_start, window_en
 # storage, and is shared by leader and validators, so both sides run
 # the same code).
 # --------------------------------------------------------------------------
-def _fetch_bound_source(url: str, name: str) -> str:
+def _fetch_bound_source(url: str, name: str):
     """Fetch one bound catalogue, failing closed on any problem.
 
     The primary USGS catalogue must load before a round can settle,
     and both bound catalogues must load — there is no one-feed
     payout. A network error, 429 or 5xx is [TRANSIENT]
-    (worth retrying); any other non-2xx or an empty body is
-    [EXTERNAL]. Either way the policy stays ACTIVE and nothing
-    settles. Any 2xx counts as loaded: a feed that returns 202 with
-    a full body is readable evidence.
+    (worth retrying); any other non-2xx, or an empty body on a
+    response that should carry one, is [EXTERNAL]. Either way the
+    policy stays ACTIVE and nothing settles. Any 2xx counts as
+    loaded: a feed that returns 202 with a full body is readable
+    evidence.
+
+    HTTP 204 is the one empty answer that is evidence, not a
+    failure. In FDSN semantics 204 No Content means the query
+    matched no events — a quiet window — so it returns None here
+    and the caller records that source as zero quakes with no
+    maximum, taking part in the agreed minimum like any other
+    loaded catalogue. Both bound catalogues get the same reading.
+    An empty body on a 200 stays [EXTERNAL]: that status promises
+    a document, and a missing one is a malformed response, not a
+    quiet window. A 204 that somehow carries a body is likewise
+    malformed — the status and the body contradict each other —
+    and fails closed rather than guessing which half to believe.
     """
     try:
         resp = gl.nondet.web.get(url)
@@ -961,6 +988,13 @@ def _fetch_bound_source(url: str, name: str) -> str:
         text = raw.decode("utf-8", "ignore")
     else:
         text = str(raw)
+    if status == 204:
+        if len(text.strip()) != 0:
+            _fail(
+                ERR_EXTERNAL,
+                name + " catalogue answered 204 with a body; not settling",
+            )
+        return None
     if len(text) == 0:
         _fail(ERR_EXTERNAL, name + " catalogue returned an empty response")
     return text
@@ -980,7 +1014,10 @@ def _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, wind
     excerpts = []
     for index in range(len(urls)):
         text = _fetch_bound_source(urls[index], names[index])
-        entries = _parse_catalogue_magnitudes(text, names[index])
+        # None is the 204 no-data answer: a loaded catalogue with no
+        # events for this query, counted as zero with no maximum.
+        no_data = text is None
+        entries = [] if no_data else _parse_catalogue_magnitudes(text, names[index])
         if len(entries) == 0:
             parsed.append({"max_tenths": 0, "count": 0})
         else:
@@ -990,7 +1027,9 @@ def _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, wind
                     "count": len(entries),
                 }
             )
-        excerpts.append({"source": urls[index], "text": _extract_excerpt(entries)})
+        excerpts.append(
+            {"source": urls[index], "text": _extract_excerpt(entries, no_data)}
+        )
     prompt = _build_quake_prompt(lat_micro, lon_micro, radius_km, window_start, window_end, excerpts)
     try:
         answer = gl.nondet.exec_prompt(prompt, response_format="json")
