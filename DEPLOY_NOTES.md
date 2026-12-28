@@ -17,8 +17,12 @@
 > settle; the EMSC catalogue must load too, or the round fails
 > closed with the policy ACTIVE. Earlier settlement-safety
 > behaviour is unchanged: sources are bound to the policy (the
-> attestation call takes no URL), extraction scans the complete
-> feed, the insurer cannot cancel once coverage has started, and a
+> attestation call takes no URL), extraction parses the complete
+> feed as JSON in deterministic code — every
+> `features[].properties.mag` entry, no entry cap, no truncation,
+> null magnitudes skipped, malformed catalogue JSON failing the
+> round closed with the policy ACTIVE — the insurer cannot cancel
+> once coverage has started, and a
 > below-threshold reading inside 7 days after the window ends is a
 > retryable observation. Deploy this version fresh and run the
 > checklist below. The checklist stages a later independent policy
@@ -158,7 +162,8 @@ consensus call, so it takes longer than the other writes.
 
 - Expected: returns `status` `PAID`, `outcome` `PAID`, an agreed
   magnitude at or above the threshold (the minimum across the two
-  bound catalogues' maxima, taken over each complete feed),
+  bound catalogues' maxima, each parsed from every feature in the
+  complete feed),
   `sources_loaded` `2`, `sources_failed` `0`, `attempts` `1`, and
   an `evidence_digest` of 64 hex characters. Write the digest
   down — step 5 compares against it.
@@ -303,7 +308,21 @@ demonstrations live in `tests/direct/test_earthquake_attestation.py`:
   `test_one_bound_source_failing_fails_closed` covers the other
   failure shapes (EMSC 404, an empty primary body) the same way.
 - A qualifying M7.4 sitting at entry 41 of a 45-event catalogue is
-  found and pays (`test_qualifying_event_beyond_entry_40_is_not_missed`).
+  found and pays (`test_qualifying_event_beyond_entry_40_is_not_missed`),
+  and so is the sharper case: forty M5.1 entries followed by an
+  M7.4 against an M6.0 threshold, in both catalogues, pays with an
+  agreed magnitude of 74 and a count of 41
+  (`test_forty_m5_1_entries_before_m7_4_are_not_missed`). A live
+  catalogue cannot be staged with that exact shape, so this stays
+  a direct test.
+- Malformed catalogue JSON fails closed: a non-JSON body, a
+  `features` value that is not a list, a magnitude printed as a
+  string, a missing magnitude, and a boolean magnitude each revert
+  as `[EXTERNAL]` with the policy still ACTIVE and no attempt
+  recorded, and a retry on well-formed feeds then settles
+  (`test_malformed_catalogue_json_fails_closed`). A "mag" outside
+  `features[].properties` — in metadata or inside a string — never
+  counts (`test_magnitude_outside_features_is_ignored`).
 - A caller-controlled feed showing a huge quake cannot force a
   settlement (`test_altered_source_cannot_force_settlement`).
 

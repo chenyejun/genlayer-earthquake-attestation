@@ -38,14 +38,25 @@ both catalogues to agree the threshold was reached, so a single feed
 overstating a magnitude cannot trigger a payout on its own. The
 agreed quake count is likewise the minimum across the two counts.
 
-Extraction scans the **complete feed** in deterministic code: every
-numeric magnitude entry is counted and the maximum is taken over all
-of them, so a qualifying event late in a long catalogue is never
-missed. The model only transcribes each source's strongest magnitude
-exactly as printed in the excerpt it is shown (the excerpt always
-includes the strongest entries, wherever they sit in the feed), and
-the transcription is checked against the complete scan before
-anything settles. The settlement math is deterministic code.
+Extraction parses the **complete feed** in deterministic code. Each
+catalogue response is parsed as JSON and every feature's magnitude
+(`features[].properties.mag`, the same shape in USGS GeoJSON and
+EMSC JSON) is read: the per-source maximum and count are computed
+over the whole feature list, with no entry cap and no truncation, so
+a qualifying event late in a long catalogue is never missed — forty
+M5.1 entries followed by an M7.4 still yield a maximum of M7.4 and a
+count of 41 (`test_forty_m5_1_entries_before_m7_4_are_not_missed`).
+Magnitude tokens are kept exactly as printed during the parse, so no
+binary floating point ever touches them; a null magnitude is skipped
+and not counted, and a "mag" anywhere else in the document does not
+count. A response that is not well-formed catalogue JSON — not JSON
+at all, no feature list, a magnitude that is neither a number nor
+null — fails the round closed and the policy stays ACTIVE for a
+retry. The model only transcribes each source's strongest magnitude
+exactly as printed in the excerpt it is shown (the excerpt is built
+from the largest parsed entries, wherever they sit in the feed), and
+the transcription must match the parsed maximum before anything
+settles. The settlement math is deterministic code.
 
 ## Settlement safety
 
@@ -77,9 +88,11 @@ anything settles. The settlement math is deterministic code.
   record on that policy alone — there is no global registry of
   used digests, and a later independent policy is never blocked
   because an earlier one already settled on the same evidence.
-- **Complete evidence.** The maximum is computed over the whole
-  feed; there is no excerpt boundary for a qualifying event to hide
-  behind.
+- **Complete evidence.** The maximum and count come from a
+  deterministic parse of every feature in the feed; there is no
+  entry cap and no excerpt boundary for a qualifying event to hide
+  behind, and malformed catalogue JSON fails closed instead of
+  settling.
 - **No unilateral cancellation.** Once coverage starts, the insurer
   cannot cancel, so a covered loss cannot be dodged before
   attestation. Cancellation is only possible before the window
@@ -176,9 +189,11 @@ kilometres.
 
 The primary USGS source must load before a round can settle, and
 both bound catalogues must load. A fetch failure, HTTP 429, or a
-5xx status fails the round as transient; any other non-2xx status
-or an empty body fails it as an external error. Either way nothing
-settles and the policy stays ACTIVE for a later retry. The worked
+5xx status fails the round as transient; any other non-2xx status,
+an empty body, or a body that is not well-formed catalogue JSON
+(not JSON, no `features` list, a magnitude that is neither a number
+nor null) fails it as an external error. Either way nothing settles
+and the policy stays ACTIVE for a later retry. The worked
 example, including the exact bound URLs the contract builds for it,
 is in `DEPLOY_NOTES.md`.
 
