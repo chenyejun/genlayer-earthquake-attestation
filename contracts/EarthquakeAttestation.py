@@ -41,15 +41,19 @@ how many sources loaded — exactly.
 
 Extraction processes the complete evidence. Catalogue feeds are heavy
 JSON documents and a busy window can list dozens of events, so the
-contract scans every magnitude entry in each feed itself, in
-deterministic code: the per-source maximum and count are computed
-over the whole response, never over a truncated excerpt, so a
-qualifying event beyond the fortieth entry cannot be missed. The
-model's job is narrower — it transcribes the largest magnitude token
-from an excerpt built around the largest entries — and the round
-fails closed unless the transcription matches the contract's own
-scan. The agreed magnitude is the MINIMUM across the two catalogues'
-maxima, computed by deterministic code, never copied from model
+contract parses each feed as JSON itself, in deterministic code, and
+reads every feature's magnitude: the per-source maximum and count are
+computed over the whole feature list, never over a truncated excerpt
+and with no cap on the number of entries, so a qualifying event
+beyond the fortieth entry cannot be missed. A response that is not
+well-formed catalogue JSON — not JSON at all, no feature list, a
+magnitude that is neither a number nor null — fails closed and the
+policy stays ACTIVE for a retry. The model's job is narrower — it
+transcribes the largest magnitude token from an excerpt built from
+the largest parsed entries — and the round fails closed unless the
+transcription matches the contract's own parsed maximum. The agreed
+magnitude is the MINIMUM across the two catalogues' maxima,
+computed by deterministic code, never copied from model
 output: a payout requires every bound catalogue to agree the
 threshold was reached, so a single feed overstating a magnitude
 cannot trigger a payout on its own. The agreed quake count is
@@ -118,11 +122,15 @@ MAX_RADIUS_KM = u256(1000)
 # one insures; above M9.5 is a once-a-century event no pool prices.
 MIN_THRESHOLD_TENTHS = u256(30)
 MAX_THRESHOLD_TENTHS = u256(95)
-# Scanned magnitudes outside this band are not catalogue magnitudes
-# (a stray number under a "mag" key in some other context) and are
-# not counted as events.
+# A parsed magnitude outside this band is not a catalogue magnitude
+# at all, so the response is treated as malformed and the round
+# fails closed rather than settling on it.
 MIN_MAGNITUDE_TENTHS = -100
 MAX_MAGNITUDE_TENTHS = 120
+# A magnitude token longer than this is not a printed catalogue
+# magnitude either; rejecting it also bounds the excerpt the model
+# is shown.
+MAX_MAGNITUDE_TOKEN_CHARS = 32
 
 # The two bound catalogues, always in this order: the configured
 # primary source, USGS FDSN, first, and EMSC FDSN second. The
@@ -137,13 +145,10 @@ PRIMARY_SOURCE_NAME = "primary USGS"
 MIN_MAGNITUDE_MARGIN_TENTHS = 20
 
 # Bounded excerpt for the model (see _extract_excerpt): the contract
-# scans the complete feed itself, and the excerpt only has to show
+# parses the complete feed itself, and the excerpt only has to show
 # the largest entries so the model can transcribe the maximum token
 # in context. The cap bounds the prompt, never the evidence.
-EXTRACT_MAX_SLICES = 10
-EXTRACT_SLICE_LEAD_CHARS = 40
-EXTRACT_SLICE_TAIL_CHARS = 160
-MAX_EXCERPT_CHARS = 6000
+EXTRACT_MAX_ENTRIES = 10
 
 # Coverage-window validity, always judged against the current time:
 # a window runs at most 366 days (annual cover), starts at most 31
@@ -523,22 +528,22 @@ def _source_urls(lat_micro, lon_micro, radius_km, threshold_tenths, window_start
 
 
 # --------------------------------------------------------------------------
-# Complete-evidence extraction. The contract scans every magnitude
+# Complete-evidence extraction. The contract parses every magnitude
 # entry in a feed itself; the excerpt shown to the model is built
-# around the largest entries and only bounds the prompt.
+# from the largest parsed entries and only bounds the prompt.
 # --------------------------------------------------------------------------
 def _token_tenths(token: str):
     """Parse one magnitude token into tenths, or None.
 
-    The token is copied exactly as printed ("7.4", "-0.5", "10");
-    rounding is to the nearest tenth, halves away from zero, in
-    deterministic code. A token that is not a plain signed decimal
-    returns None.
+    The token is copied exactly as printed ("7.4", "-0.5", "10", and
+    the exponent form JSON allows, "6.4e0"); rounding is to the
+    nearest tenth, halves away from zero, in deterministic integer
+    code. A token that is not a plain signed decimal returns None.
     """
     if not isinstance(token, str):
         return None
     text = token.strip()
-    if len(text) == 0:
+    if len(text) == 0 or len(text) > 64:
         return None
     sign = 1
     if text[0] == "-":
@@ -548,6 +553,31 @@ def _token_tenths(token: str):
         text = text[1:]
     if len(text) == 0:
         return None
+    exponent = 0
+    for marker in ("e", "E"):
+        split = text.find(marker)
+        if split != -1:
+            exponent_text = text[split + 1:]
+            text = text[:split]
+            if len(exponent_text) == 0:
+                return None
+            exponent_sign = 1
+            if exponent_text[0] == "-":
+                exponent_sign = -1
+                exponent_text = exponent_text[1:]
+            elif exponent_text[0] == "+":
+                exponent_text = exponent_text[1:]
+            if len(exponent_text) == 0:
+                return None
+            for ch in exponent_text:
+                if ch < "0" or ch > "9":
+                    return None
+            exponent = exponent_sign * int(exponent_text)
+            # A catalogue magnitude never carries an exponent anywhere
+            # near this size; bounding it keeps the arithmetic small.
+            if exponent > 30 or exponent < -30:
+                return None
+            break
     dot = text.find(".")
     if dot == -1:
         whole_text = text
@@ -565,11 +595,17 @@ def _token_tenths(token: str):
     for ch in frac_text:
         if ch < "0" or ch > "9":
             return None
-    magnitude = int(whole_text) * 10
-    if len(frac_text) >= 1:
-        magnitude = magnitude + int(frac_text[0])
-    if len(frac_text) >= 2 and frac_text[1] >= "5":
-        magnitude = magnitude + 1
+    # The value is digits * 10**(exponent - len(frac_text)), so the
+    # value in tenths is digits scaled by one more power of ten.
+    digits = int(whole_text + frac_text)
+    shift = exponent - len(frac_text) + 1
+    if shift >= 0:
+        magnitude = digits * (10**shift)
+    else:
+        divisor = 10 ** (-shift)
+        magnitude = digits // divisor
+        if 2 * (digits % divisor) >= divisor:
+            magnitude = magnitude + 1
     return sign * magnitude
 
 
@@ -581,91 +617,137 @@ def _is_missing_token(raw) -> bool:
     return raw.strip().lower() in ("null", "none", "missing", "")
 
 
-def _scan_magnitudes(text: str) -> list:
-    """Every numeric magnitude entry in one feed, as (position, tenths)
-    pairs in feed order.
+def _json_number(token: str) -> tuple:
+    """Tag one JSON number token while parsing a catalogue.
 
-    USGS GeoJSON and EMSC JSON both carry magnitudes under a "mag"
-    key. The scan reads the complete response — there is no entry
-    cap — so the maximum and count derived from it cannot miss an
-    event however far down the feed it sits. Entries with a null or
-    non-numeric magnitude are not events with a magnitude and are
-    skipped; values outside the plausible magnitude band are stray
-    numbers under a "mag" key in some other context and are skipped
-    too. The scan is a pure function of the page text, so leader and
-    validator derive the identical list from the identical feed.
+    json.loads is given this as both parse_float and parse_int, so
+    every JSON number arrives as a ("json-number", token) pair with
+    the token exactly as printed, and no binary floating point ever
+    touches a magnitude. The tag is what tells a numeric magnitude
+    apart from a string that merely looks like one ("7.4" the string
+    stays a plain str and is malformed, 7.4 the number is tagged).
+    JSON itself never produces a tuple, so the tag cannot be forged
+    by anything inside the document.
     """
+    return ("json-number", token)
+
+
+def _parse_catalogue_magnitudes(text: str, name: str) -> list:
+    """Every numeric magnitude in one feed, as (feature index, token,
+    tenths) triples in feed order, parsed deterministically.
+
+    USGS GeoJSON and EMSC JSON have the same shape: a top-level
+    object whose "features" list holds one object per event, each
+    with the magnitude at properties.mag. Only that field is read —
+    a "mag" anywhere else in the document, or inside a string value,
+    is not an event magnitude and never counts. The whole feature
+    list is processed, with no entry cap and no truncation, so the
+    maximum and count derived from it cannot miss an event however
+    far down the feed it sits: forty M5.1 entries followed by an
+    M7.4 still yield a maximum of 74 and a count of 41.
+
+    A null magnitude is an event the catalogue has not sized yet; it
+    is skipped and not counted. Anything structurally off — the body
+    is not JSON, the top level is not an object, "features" is not a
+    list, a feature has no properties object or no magnitude, or a
+    magnitude is neither a number nor null (a string, a boolean, an
+    object) — is malformed evidence: the round fails closed as
+    [EXTERNAL], the policy stays ACTIVE, and nothing settles on a
+    feed the contract could not fully read. The parse is a pure
+    function of the response text, so leader and validator derive
+    the identical list from the identical feed.
+    """
+
+    def malformed(detail: str) -> None:
+        _fail(
+            ERR_EXTERNAL,
+            name + " catalogue response is malformed (" + detail + "); not settling",
+        )
+
+    def reject_constant(value: str) -> None:
+        # NaN / Infinity are not JSON numbers, however lenient the
+        # parser is about them by default.
+        malformed("not valid JSON")
+
+    try:
+        document = json.loads(
+            text,
+            parse_float=_json_number,
+            parse_int=_json_number,
+            parse_constant=reject_constant,
+        )
+    except gl.vm.UserError:
+        raise
+    except Exception:
+        malformed("not valid JSON")
+    if not isinstance(document, dict):
+        malformed("top level is not a JSON object")
+    features = document.get("features")
+    if not isinstance(features, list):
+        malformed('"features" is not a list')
     entries = []
-    for anchor in ('"mag":', '"magnitude":'):
-        start = 0
-        while True:
-            pos = text.find(anchor, start)
-            if pos == -1:
-                break
-            start = pos + len(anchor)
-            index = start
-            while index < len(text) and text[index] in " \t\r\n":
-                index = index + 1
-            token_start = index
-            if index < len(text) and text[index] == "-":
-                index = index + 1
-            digits = 0
-            while index < len(text) and "0" <= text[index] <= "9":
-                index = index + 1
-                digits = digits + 1
-            if digits == 0:
-                continue
-            if index < len(text) and text[index] == ".":
-                frac_start = index + 1
-                frac_end = frac_start
-                while frac_end < len(text) and "0" <= text[frac_end] <= "9":
-                    frac_end = frac_end + 1
-                if frac_end > frac_start:
-                    index = frac_end
-            tenths = _token_tenths(text[token_start:index])
-            if tenths is None:
-                continue
-            if tenths < MIN_MAGNITUDE_TENTHS or tenths > MAX_MAGNITUDE_TENTHS:
-                continue
-            entries.append((pos, tenths))
-    entries.sort(key=lambda entry: entry[0])
+    for index in range(len(features)):
+        feature = features[index]
+        where = "feature " + str(index + 1)
+        if not isinstance(feature, dict):
+            malformed(where + " is not a JSON object")
+        properties = feature.get("properties")
+        if not isinstance(properties, dict):
+            malformed(where + " has no properties object")
+        if "mag" not in properties:
+            malformed(where + " has no magnitude")
+        magnitude = properties["mag"]
+        if magnitude is None:
+            continue
+        if (
+            not isinstance(magnitude, tuple)
+            or len(magnitude) != 2
+            or magnitude[0] != "json-number"
+            or not isinstance(magnitude[1], str)
+        ):
+            malformed(where + " magnitude is not a number")
+        token = magnitude[1]
+        if len(token) > MAX_MAGNITUDE_TOKEN_CHARS:
+            malformed(where + " magnitude token is too long")
+        tenths = _token_tenths(token)
+        if tenths is None:
+            malformed(where + " magnitude is not a plain decimal")
+        if tenths < MIN_MAGNITUDE_TENTHS or tenths > MAX_MAGNITUDE_TENTHS:
+            malformed(where + " magnitude is outside the plausible range")
+        entries.append((index, token, tenths))
     return entries
 
 
-def _extract_excerpt(text: str, entries: list) -> str:
-    """Bounded excerpt around the largest magnitude entries.
+def _extract_excerpt(entries: list) -> str:
+    """Bounded excerpt listing the largest parsed magnitude entries.
 
     The header states how many numeric magnitude entries the feed
-    holds in total. Slices are cut around the largest entries (the
-    maximum is always among them, wherever it sits in the feed) and
-    presented in feed order, so the model can transcribe the maximum
-    token in context. When the feed holds no numeric magnitude, the
-    page head is returned instead, so the model can see the empty
-    list and report no magnitude. The excerpt bounds the prompt
-    only; the maximum and count themselves come from the complete
-    scan, never from what fits in the excerpt.
+    holds in total. The largest entries (the maximum is always among
+    them, wherever it sits in the feed) are listed in feed order with
+    their magnitude token exactly as printed, so the model can
+    transcribe the maximum token. When the feed holds no numeric
+    magnitude, the excerpt says so, and the model reports no
+    magnitude. The excerpt bounds the prompt only; the maximum and
+    count themselves come from the complete parse, never from what
+    fits in the excerpt.
     """
     if len(entries) == 0:
-        return "magnitude entries in this source: 0\n" + text[:MAX_EXCERPT_CHARS]
-    ranked = sorted(entries, key=lambda entry: (-entry[1], entry[0]))
-    shown = sorted(ranked[:EXTRACT_MAX_SLICES], key=lambda entry: entry[0])
-    slices = []
-    for pos, _tenths in shown:
-        begin = pos - EXTRACT_SLICE_LEAD_CHARS
-        if begin < 0:
-            begin = 0
-        end = pos + EXTRACT_SLICE_TAIL_CHARS
-        slices.append(text[begin:end])
+        return "magnitude entries in this source: 0\n(no numeric magnitude entries)"
+    ranked = sorted(entries, key=lambda entry: (-entry[2], entry[0]))
+    shown = sorted(ranked[:EXTRACT_MAX_ENTRIES], key=lambda entry: entry[0])
+    lines = []
+    for index, token, _tenths in shown:
+        lines.append('entry ' + str(index + 1) + ': "mag": ' + token)
     header = (
         "magnitude entries in this source: " + str(len(entries))
         + " (showing the " + str(len(shown)) + " largest)\n"
     )
-    return header + "\n---\n".join(slices)
+    return header + "\n".join(lines)
 
 
-def _validate_quake_answer(answer, bound_sources: list, scans: list) -> list:
+def _validate_quake_answer(answer, bound_sources: list, parsed: list) -> list:
     """Check the model's per-source maximum transcriptions against the
-    contract's own complete scan; return per-source entries in bound
+    contract's own complete parse; return per-source entries in bound
     source order.
 
     The answer must be a JSON object with a "sources" list holding
@@ -673,11 +755,11 @@ def _validate_quake_answer(answer, bound_sources: list, scans: list) -> list:
     max_magnitude_raw the largest magnitude token in that source's
     excerpt copied character for character ("null" when the source
     shows no numeric magnitude). The transcription must parse to
-    exactly the maximum the complete scan found — a model that
+    exactly the maximum the complete parse found — a model that
     copies a smaller entry, invents a larger one, or reports a
-    magnitude where the scan found none is an [LLM_ERROR], and the
+    magnitude where the parse found none is an [LLM_ERROR], and the
     round fails closed instead of settling on it. The per-source
-    tenths and counts stored in the result come from the scan, in
+    tenths and counts stored in the result come from the parse, in
     deterministic code, never from model output.
     """
     if not isinstance(answer, dict):
@@ -701,9 +783,9 @@ def _validate_quake_answer(answer, bound_sources: list, scans: list) -> list:
         if url not in by_source:
             _fail(ERR_LLM, "model answer has no magnitude for a bound source")
         raw_token = by_source[url]
-        scan = scans[index]
-        scan_max = scan["max_tenths"]
-        if scan["count"] == 0:
+        source_parsed = parsed[index]
+        parsed_max = source_parsed["max_tenths"]
+        if source_parsed["count"] == 0:
             if not _is_missing_token(raw_token):
                 _fail(ERR_LLM, "model reported a magnitude where the source shows none")
             raw_text = "null"
@@ -711,14 +793,14 @@ def _validate_quake_answer(answer, bound_sources: list, scans: list) -> list:
             if not isinstance(raw_token, str):
                 _fail(ERR_LLM, "model maximum magnitude is not a string token")
             raw_text = raw_token.strip()
-            if _token_tenths(raw_text) != scan_max:
-                _fail(ERR_LLM, "model maximum magnitude does not match the catalogue scan")
+            if _token_tenths(raw_text) != parsed_max:
+                _fail(ERR_LLM, "model maximum magnitude does not match the parsed catalogue maximum")
         entries.append(
             {
                 "source": url,
                 "max_magnitude_raw": raw_text,
-                "max_magnitude_tenths": scan_max if scan_max > 0 else 0,
-                "quake_count": scan["count"],
+                "max_magnitude_tenths": parsed_max if parsed_max > 0 else 0,
+                "quake_count": source_parsed["count"],
             }
         )
     return entries
@@ -819,8 +901,8 @@ def _build_quake_prompt(lat_micro, lon_micro, radius_km, window_start, window_en
         "for the "
         "insured place, radius, and window; the second excerpt is the "
         "EMSC FDSN catalogue answer for the same query. Each excerpt "
-        "shows slices around the largest magnitude entries in that "
-        "catalogue, and its header states how many magnitude entries "
+        "lists the largest magnitude entries in that catalogue, "
+        "and its header states how many magnitude entries "
         "the catalogue holds in total.\n\n"
         "Rules:\n"
         '- "source" must be one of the URLs listed below, copied exactly, '
@@ -885,7 +967,7 @@ def _fetch_bound_source(url: str, name: str) -> str:
 
 
 def _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end) -> dict:
-    """Fetch the two bound catalogues, scan each complete feed, have
+    """Fetch the two bound catalogues, parse each complete feed, have
     the model transcribe each maximum token, and return the
     judgement: the agreed magnitude (the minimum across the two
     catalogues' maxima), the agreed quake count (the minimum across
@@ -894,27 +976,27 @@ def _judge(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, wind
     reading."""
     urls = _source_urls(lat_micro, lon_micro, radius_km, threshold_tenths, window_start, window_end)
     names = [PRIMARY_SOURCE_NAME, "EMSC"]
-    scans = []
+    parsed = []
     excerpts = []
     for index in range(len(urls)):
         text = _fetch_bound_source(urls[index], names[index])
-        entries = _scan_magnitudes(text)
+        entries = _parse_catalogue_magnitudes(text, names[index])
         if len(entries) == 0:
-            scans.append({"max_tenths": 0, "count": 0})
+            parsed.append({"max_tenths": 0, "count": 0})
         else:
-            scans.append(
+            parsed.append(
                 {
-                    "max_tenths": max(tenths for _pos, tenths in entries),
+                    "max_tenths": max(tenths for _index, _token, tenths in entries),
                     "count": len(entries),
                 }
             )
-        excerpts.append({"source": urls[index], "text": _extract_excerpt(text, entries)})
+        excerpts.append({"source": urls[index], "text": _extract_excerpt(entries)})
     prompt = _build_quake_prompt(lat_micro, lon_micro, radius_km, window_start, window_end, excerpts)
     try:
         answer = gl.nondet.exec_prompt(prompt, response_format="json")
     except Exception:
         raise gl.vm.UserError("[LLM_ERROR] quake model call failed")
-    per_source = _validate_quake_answer(answer, urls, scans)
+    per_source = _validate_quake_answer(answer, urls, parsed)
     maxima = [entry["max_magnitude_tenths"] for entry in per_source]
     counts = [entry["quake_count"] for entry in per_source]
     return {
@@ -986,7 +1068,7 @@ class EarthquakeAttestation(gl.Contract):
     # validator re-run _judge against the same two contract-built
     # bound URLs and must agree exactly on the agreed magnitude, the
     # quake count, and how many sources loaded. The agreed magnitude
-    # is the minimum across the two catalogues' complete-scan maxima,
+    # is the minimum across the two catalogues' parsed maxima,
     # computed by deterministic code on both sides, never copied from
     # model output, and no byte-equality check is used on any LLM
     # output anywhere in this contract. The validator also verifies
@@ -1145,13 +1227,14 @@ class EarthquakeAttestation(gl.Contract):
         more than 30 days after the window ends the evidence is
         stale and attestation is rejected, leaving expiry as the
         only way out. The leader and each validator fetch both
-        bound catalogues, scan every magnitude entry in each complete
+        bound catalogues, parse every magnitude entry in each complete
         feed, and transcribe the maximum token; the round only
         finalizes when both sides agree exactly on the agreed
         magnitude (the minimum across the two catalogues' maxima),
         the quake count, and how many sources loaded. If the primary
         USGS catalogue — or the EMSC catalogue — cannot be loaded,
-        the round fails closed and the policy stays ACTIVE, so the
+        or either response is not well-formed catalogue JSON, the
+        round fails closed and the policy stays ACTIVE, so the
         attestation can be retried.
 
         Settlement is deterministic: an agreed magnitude at or above
