@@ -463,7 +463,7 @@ def test_one_bound_source_failing_fails_closed():
         assert contract.get_policy(1)["pool_balance"] == 5 * ONE_GEN
 
 
-# -- complete-evidence extraction ------------------------------------------
+# -- complete-evidence extraction: deterministic JSON parsing --------------
 
 
 def test_qualifying_event_beyond_entry_40_is_not_missed():
@@ -473,7 +473,7 @@ def test_qualifying_event_beyond_entry_40_is_not_missed():
         _create_policy(contract, vm, insurer, beneficiary)
         # 45 events per catalogue; the first 40 are all M4.5 and the
         # qualifying M7.4 sits at entry 41. A truncated excerpt would
-        # miss it; the complete scan cannot.
+        # miss it; the complete parse cannot.
         magnitudes = ["4.5"] * 40 + ["7.4"] + ["4.5"] * 4
         body = _feed(*magnitudes)
         _mock_attest(
@@ -490,7 +490,131 @@ def test_qualifying_event_beyond_entry_40_is_not_missed():
         assert contract.get_policy(1)["pool_balance"] == 0
 
 
-def test_scan_counts_only_numeric_magnitudes():
+def test_forty_m5_1_entries_before_m7_4_are_not_missed():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        # Threshold M6.0 (the default policy). Each catalogue lists
+        # forty M5.1 events and only then the qualifying M7.4, as
+        # entry 41. Reading just the head of the feed would settle
+        # this as no payout; the complete deterministic parse of
+        # every feature cannot miss it.
+        _create_policy(contract, vm, insurer, beneficiary, threshold=60)
+        body = _feed(*(["5.1"] * 40 + ["7.4"]))
+        _mock_attest(
+            vm,
+            {URL_USGS: body, URL_EMSC: body},
+            _answer((URL_USGS, "7.4"), (URL_EMSC, "7.4")),
+        )
+
+        result = _attest(contract, 1)
+
+        assert result["status"] == "PAID"
+        assert result["outcome"] == "PAID"
+        assert result["agreed_magnitude_tenths"] == 74
+        assert result["quake_count"] == 41
+        assert contract.get_policy(1)["pool_balance"] == 0
+
+
+def test_malformed_catalogue_json_fails_closed():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(contract, vm, insurer, beneficiary)
+        answer = _answer((URL_USGS, "6.4"), (URL_EMSC, "6.4"))
+        good_usgs = _fixture("usgs-m6.4.json")
+        good_emsc = _fixture("emsc-m6.4.json")
+
+        # A body that is not JSON at all.
+        _mock_attest(vm, {URL_USGS: "this is not json", URL_EMSC: good_emsc}, answer)
+        with vm.expect_revert(
+            "[EXTERNAL] primary USGS catalogue response is malformed (not valid JSON)"
+        ):
+            _attest(contract, 1)
+
+        # "features" that is not a list.
+        _mock_attest(vm, {URL_USGS: good_usgs, URL_EMSC: '{"features":{}}'}, answer)
+        with vm.expect_revert(
+            '[EXTERNAL] EMSC catalogue response is malformed ("features" is not a list)'
+        ):
+            _attest(contract, 1)
+
+        # A magnitude printed as a string is not a numeric magnitude,
+        # however numeric it looks.
+        _mock_attest(vm, {URL_USGS: _feed('"7.4"'), URL_EMSC: good_emsc}, answer)
+        with vm.expect_revert(
+            "[EXTERNAL] primary USGS catalogue response is malformed "
+            "(feature 1 magnitude is not a number)"
+        ):
+            _attest(contract, 1)
+
+        # A feature with no magnitude at all, and one whose magnitude
+        # is a boolean: neither is a number or null.
+        _mock_attest(
+            vm,
+            {URL_USGS: good_usgs, URL_EMSC: '{"features":[{"properties":{}}]}'},
+            answer,
+        )
+        with vm.expect_revert(
+            "[EXTERNAL] EMSC catalogue response is malformed "
+            "(feature 1 has no magnitude)"
+        ):
+            _attest(contract, 1)
+        _mock_attest(
+            vm,
+            {URL_USGS: '{"features":[{"properties":{"mag":true}}]}', URL_EMSC: good_emsc},
+            answer,
+        )
+        with vm.expect_revert(
+            "[EXTERNAL] primary USGS catalogue response is malformed "
+            "(feature 1 magnitude is not a number)"
+        ):
+            _attest(contract, 1)
+
+        # Nothing settled on any of those feeds, and no attempt was
+        # recorded: the policy is still ACTIVE with the funds locked.
+        policy = contract.get_policy(1)
+        assert policy["status"] == "ACTIVE"
+        assert policy["attempts"] == 0
+        assert policy["pool_balance"] == 5 * ONE_GEN
+
+        # Once both catalogues answer with well-formed JSON again,
+        # the retry settles normally.
+        _mock_attest(vm, {URL_USGS: good_usgs, URL_EMSC: good_emsc}, answer)
+        result = _attest(contract, 1)
+        assert result["status"] == "PAID"
+        assert result["agreed_magnitude_tenths"] == 64
+
+
+def test_magnitude_outside_features_is_ignored():
+    vm = _setup()
+    with vm.activate():
+        contract, insurer, beneficiary, stranger = _deploy(vm)
+        _create_policy(
+            contract, vm, insurer, beneficiary, window_start=OLD_START, window_end=OLD_END
+        )
+        # A "mag" in the metadata and another inside a place-name
+        # string are not event magnitudes: only
+        # features[].properties.mag counts, so this feed's maximum
+        # is M5.1 with one event, not M9.9.
+        body = (
+            '{"metadata":{"mag":9.9},"features":['
+            '{"properties":{"mag":5.1,"place":"\\"mag\\": 9.9"}}]}'
+        )
+        _mock_attest(
+            vm,
+            {OLD_USGS: body, OLD_EMSC: body},
+            _answer((OLD_USGS, "5.1"), (OLD_EMSC, "5.1")),
+        )
+
+        result = _attest(contract, 1)
+
+        assert result["status"] == "NO_PAYOUT"
+        assert result["agreed_magnitude_tenths"] == 51
+        assert result["quake_count"] == 1
+
+
+def test_parse_counts_only_numeric_magnitudes():
     vm = _setup()
     with vm.activate():
         contract, insurer, beneficiary, stranger = _deploy(vm)
@@ -876,7 +1000,7 @@ def test_bad_model_answers_are_llm_errors():
             _attest(contract, 1)
 
         # A transcribed maximum below the catalogue's true maximum:
-        # the complete scan knows better, so the round fails closed.
+        # the complete parse knows better, so the round fails closed.
         _mock_attest(vm, bodies, _answer((URL_USGS, "5.1"), (URL_EMSC, "6.4")))
         with vm.expect_revert("[LLM_ERROR]"):
             _attest(contract, 1)
